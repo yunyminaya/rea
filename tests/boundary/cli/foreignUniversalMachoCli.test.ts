@@ -11,7 +11,6 @@ import { cliTest } from "../../support/cli/cliFixture.js";
 
 const environment = { REA_LOG_LEVEL: "silent" } as const;
 
-// The one slice of each container below is never the host's architecture.
 const foreign =
   process.arch === "arm64"
     ? { name: "x86_64", cpuType: 0x01000007 }
@@ -49,11 +48,11 @@ cliTest.skipIf(process.platform !== "darwin")(
     expect(result.exitCode, result.stderr).toBe(0);
     const evidence = z
       .object({
-        subject: z.object({ format: z.string() }),
+        subject: z.object({ identity: z.object({ format: z.string() }) }),
         normalized_result: listArchitecturesSchema,
       })
       .parse(result.json);
-    expect(evidence.subject.format).toBe("mach-o-universal");
+    expect(evidence.subject.identity.format).toBe("mach-o-universal");
     expect(evidence.normalized_result.architectures).toMatchObject({
       total: 1,
       exhaustive: true,
@@ -77,7 +76,6 @@ cliTest.skipIf(process.platform === "darwin")(
       environment,
     });
 
-    // The target is admitted; only the macOS-only lipo inventory is refused.
     expect(result.exitCode).not.toBe(0);
     expect(result.json).toMatchObject({
       code: "capability_unavailable",

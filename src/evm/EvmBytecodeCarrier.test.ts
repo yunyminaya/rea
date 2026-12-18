@@ -34,7 +34,7 @@ it("rejects a long interior separator run without pathological backtracking", as
   `;
   await promisify(execFile)(
     process.execPath,
-    ["--input-type=module", "-e", source],
+    ["--import", "tsx", "--input-type=module", "-e", source],
     {
       timeout: 15_000,
       killSignal: "SIGKILL",

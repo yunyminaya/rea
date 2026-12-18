@@ -53,7 +53,8 @@ they do not claim a destination directory. Their `relative_offset` and
 Every declared span must end before the PYZ table of contents.
 Malformed CArchive TOC rows identify their zero-based table index and byte offset
 within the TOC, including truncated headers, invalid names, compression flags,
-and type codes. The failure retains its original format reason.
+and type codes. The failure retains its original format reason. A TOC name
+requires a NUL terminator, and all remaining bytes in the record must be zero.
 PYZ `compression_flag` is derived from storage: nonempty payloads are compressed,
 including legacy namespaces; an empty namespace has no compressed payload.
 
@@ -140,7 +141,7 @@ input span; trailing junk and concatenated streams are refused.
 Plaintext expansion has an aggregate archive-derived budget. Exceeding a budget
 returns a resource failure.
 
-Supported final Python bytecode magic values cover Python 3.7 through 3.14.
+Supported final Python bytecode magic values cover Python 3.7 through 3.15.
 Supported marshal directory values are lists, tuples, strings, integers and
 bytes, including interned Unicode strings used for module names. Unicode strings
 use CPython's UTF-8 `surrogatepass` encoding, preserving lone surrogate code

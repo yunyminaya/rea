@@ -5,18 +5,24 @@ import { runInNewContext } from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { z } from "zod";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
+import {
+  lazyLocalToolsMcp,
+  type connectLocalToolsMcp,
+} from "../../fixtures/localToolsMcp.js";
 import { writeFixtureFiles } from "../../support/javascriptApplicationFixture.js";
 import { cliTest, type TestCli } from "../../support/cli/cliFixture.js";
 import { javascriptApplicationAnalysisResultSchema } from "../../../src/domain/javascript/javascriptApplicationAnalysis.js";
 import { applicationFeatureTraceResultSchema } from "../../../src/domain/javascript/javascriptFeatureTraceSchemas.js";
-import { analyzeJavaScriptDirectory } from "../../support/cli/javascriptApplication.js";
 import {
-  analysisViewResultSchema,
-  javascriptApplicationSummaryViewResultSchema,
-} from "../../../src/domain/analysisView/analysisViewResult.js";
+  analyzeJavaScriptDirectory,
+  parseApplicationResult,
+} from "../../support/cli/javascriptApplication.js";
+import { analysisViewResultSchema } from "../../../src/domain/analysisView/analysisViewResult.js";
+import { javascriptApplicationSummaryViewResultSchema } from "../../../src/domain/analysisView/summarySchemas/javascriptApplicationSummarySchema.js";
 
 const sourcePositionSchema = z.object({ line: z.number(), column: z.number() });
+const silentCliEnv = { REA_LOG_LEVEL: "silent" } as const;
+const sharedMcp = lazyLocalToolsMcp();
 const callPathConditionSchema = z.object({
   expression: z.string(),
   location: z.object({
@@ -128,6 +134,62 @@ for (const fixture of restArrayPropertyCases)
     },
   );
 
+cliTest(
+  "pairs renderer invokes with wrapper registrations on exact template channels through the public CLI",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-electron-template-channel-",
+    );
+    await writeFixtureFiles(root, {
+      "main.cjs": `const { ipcMain } = require("electron");
+        function register(channel, handler) { ipcMain.handle(channel, handler); }
+        register("app:quoted", () => 1);
+        register(\`app:template\`, () => 2);`,
+      "preload.cjs": `const { contextBridge, ipcRenderer } = require("electron");
+        contextBridge.exposeInMainWorld(\`desktop\`, {
+          quoted: () => ipcRenderer.invoke("app:quoted"),
+          template: () => ipcRenderer.invoke("app:template"),
+        });`,
+    });
+    const application = await analyzeJavaScriptDirectory("CLI", cli, root);
+    const observations = application.graph.nodes.flatMap(
+      (node) => node.observations,
+    );
+    expect(
+      application.graph.nodes
+        .filter((node) => node.kind === "ipc-channel")
+        .flatMap((node) => node.observations)
+        .filter(({ properties }) => properties.side === "main")
+        .map(
+          ({ properties, evidence }) =>
+            `${String(properties.channel)} ${evidence.state}`,
+        )
+        .sort(),
+    ).toEqual([
+      "app:quoted inferred",
+      "app:template inferred",
+      "null observed",
+    ]);
+    expect(
+      observations
+        .filter(({ properties }) => properties.step_kind === "terminal")
+        .map(
+          ({ properties }) =>
+            `${String(properties.entry)} -> ${String(properties.channel)}`,
+        )
+        .sort(),
+    ).toEqual([
+      "desktop.quoted -> app:quoted",
+      "desktop.template -> app:template",
+    ]);
+    expect(application.summary.ipc).toMatchObject({
+      paired_renderer_transmissions: 2,
+      ambiguous_renderer_transmissions: 0,
+      unpaired_literal_renderer_transmissions: 0,
+    });
+  },
+);
+
 const analyze = async (cli: TestCli, extra = "") => {
   const root = await createTestTempDirectory("rea-electron-wrapped-paths-");
   await writeFixtureFiles(root, {
@@ -141,13 +203,10 @@ const analyze = async (cli: TestCli, extra = "") => {
   });
   const output = await cli.run({
     arguments: ["analyze-javascript-application", root, "--json"],
+    environment: silentCliEnv,
   });
   expect(output.exitCode, output.stderr).toBe(0);
-  const { normalized_result: result } = z
-    .object({
-      normalized_result: javascriptApplicationAnalysisResultSchema,
-    })
-    .parse(output.json);
+  const result = parseApplicationResult(output.json);
   return { root, application: output.json, ...result };
 };
 
@@ -221,6 +280,7 @@ cliTest(
     );
     const traced = await cli.run({
       arguments: ["trace-application-feature", input, "--json"],
+      environment: silentCliEnv,
     });
     expect(traced.exitCode).toBe(0);
     const { normalized_result: trace } = z
@@ -242,97 +302,80 @@ cliTest(
   },
 );
 
+const partialFallthrough = (name: string, body: string, condition: string) =>
+  ({ name, body, conditions: [condition], coverage: "partial" }) as const;
+
+const completeFallthrough = (name: string, body: string) =>
+  ({ name, body, conditions: [], coverage: "complete" }) as const;
+
 const fallthroughCases = [
-  {
-    name: "conditional early return",
-    body: 'if(x)return;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: ["!(x)"],
-    coverage: "partial",
-  },
-  {
-    name: "equivalent nested branch",
-    body: 'if(!x){e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: ["!x"],
-    coverage: "partial",
-  },
-  {
-    name: "conditional break to enclosing label",
-    body: 'guard:{if(!x)break guard;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: ["!(!x)"],
-    coverage: "partial",
-  },
-  {
-    name: "nested label breaking enclosing label",
-    body: 'guard:{if(!x)inner:{break guard;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: ["!(!x)"],
-    coverage: "partial",
-  },
-  {
-    name: "nested label breaking itself",
-    body: 'guard:{if(!x)inner:{break inner;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "inner break skips unreachable throw",
-    body: 'guard:{if(x)inner:{break inner;throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "loop may break inner label before throw",
-    body: 'guard:{if(x)inner:{while(true){break inner;}throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "try may break inner label before throw",
-    body: 'guard:{if(x)inner:{try{break inner;}finally{}throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "ordinary loop before return retains guard",
-    body: 'if(x){while(false){}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: ["!(x)"],
-    coverage: "partial",
-  },
-  {
-    name: "true guard and ordinary loop before return",
-    body: 'if(true){while(false){}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "ordinary loop before throw retains guard",
-    body: 'if(x){for(const item of [])cleanup(item);throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: ["!(x)"],
-    coverage: "partial",
-  },
-  {
-    name: "loop local label cannot skip return",
-    body: 'if(x){while(false){local:{break local;}}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: ["!(x)"],
-    coverage: "partial",
-  },
-  {
-    name: "break to inner label does not guard outer continuation",
-    body: 'outer:{inner:{if(x)break inner;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "definite early return",
-    body: 'return;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: [],
-    coverage: "complete",
-  },
-  {
-    name: "unguarded exposure",
-    body: 'e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
-    conditions: [],
-    coverage: "complete",
-  },
+  partialFallthrough(
+    "conditional early return",
+    'if(x)return;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+    "!(x)",
+  ),
+  partialFallthrough(
+    "equivalent nested branch",
+    'if(!x){e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+    "!x",
+  ),
+  partialFallthrough(
+    "conditional break to enclosing label",
+    'guard:{if(!x)break guard;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+    "!(!x)",
+  ),
+  partialFallthrough(
+    "nested label breaking enclosing label",
+    'guard:{if(!x)inner:{break guard;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+    "!(!x)",
+  ),
+  completeFallthrough(
+    "nested label breaking itself",
+    'guard:{if(!x)inner:{break inner;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+  ),
+  completeFallthrough(
+    "inner break skips unreachable throw",
+    'guard:{if(x)inner:{break inner;throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+  ),
+  completeFallthrough(
+    "loop may break inner label before throw",
+    'guard:{if(x)inner:{while(true){break inner;}throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+  ),
+  completeFallthrough(
+    "try may break inner label before throw",
+    'guard:{if(x)inner:{try{break inner;}finally{}throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+  ),
+  partialFallthrough(
+    "ordinary loop before return retains guard",
+    'if(x){while(false){}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+    "!(x)",
+  ),
+  completeFallthrough(
+    "true guard and ordinary loop before return",
+    'if(true){while(false){}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+  ),
+  partialFallthrough(
+    "ordinary loop before throw retains guard",
+    'if(x){for(const item of [])cleanup(item);throw 0;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+    "!(x)",
+  ),
+  partialFallthrough(
+    "loop local label cannot skip return",
+    'if(x){while(false){local:{break local;}}return;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+    "!(x)",
+  ),
+  completeFallthrough(
+    "break to inner label does not guard outer continuation",
+    'outer:{inner:{if(x)break inner;}e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});}',
+  ),
+  completeFallthrough(
+    "definite early return",
+    'return;e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+  ),
+  completeFallthrough(
+    "unguarded exposure",
+    'e.contextBridge.exposeInMainWorld("api",{copy:()=>e.ipcRenderer.send("x")});',
+  ),
 ] as const;
 
 cliTest(
@@ -340,7 +383,7 @@ cliTest(
   async ({ cli }) => {
     for (const surface of ["CLI", "stdio MCP"] as const) {
       const connection =
-        surface === "stdio MCP" ? await connectLocalToolsMcp() : undefined;
+        surface === "stdio MCP" ? await sharedMcp() : undefined;
       const artifacts = new Set<string>();
       for (const fixture of fallthroughCases) {
         const root = await createTestTempDirectory(
@@ -423,11 +466,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode, output.stderr).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     const { graph } = application;
     const paths = graph.nodes
       .flatMap((node) => node.observations)
@@ -465,6 +507,7 @@ cliTest(
     );
     const traced = await cli.run({
       arguments: ["trace-application-feature", traceInput, "--json"],
+      environment: silentCliEnv,
     });
     expect(traced.exitCode).toBe(0);
     const { normalized_result: trace } = z
@@ -493,11 +536,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     const observations = application.graph.nodes.flatMap((node) =>
       node.observations.filter(
         (observation) =>
@@ -550,11 +592,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     const { graph } = application;
     expect(
       graph.nodes.some((node) =>
@@ -583,6 +624,7 @@ cliTest(
     );
     const traced = await cli.run({
       arguments: ["trace-application-feature", traceInput, "--json"],
+      environment: silentCliEnv,
     });
     expect(traced.exitCode).toBe(0);
     const { normalized_result: trace } = z
@@ -595,10 +637,49 @@ cliTest(
 
 for (const surface of ["CLI", "stdio MCP"] as const) {
   cliTest(
+    `does not invent deleted bridge members through ${surface}`,
+    async ({ cli }) => {
+      const root = await createTestTempDirectory(
+        "rea-electron-member-presence-",
+      );
+      await writeFixtureFiles(root, {
+        "preload.cjs": `const { contextBridge, ipcRenderer } = require("electron");
+          function expose(key, api) {
+            delete api.missing;
+            contextBridge.exposeInMainWorld(key, api);
+          }
+          expose("api", { keep() { ipcRenderer.send("keep"); } });`,
+      });
+      const application = await analyzeJavaScriptDirectory(surface, cli, root, {
+        mcpCall: surface === "stdio MCP" ? (await sharedMcp()).call : undefined,
+      });
+      const bridge = application.graph.nodes
+        .filter((node) => node.kind === "context-bridge-api")
+        .flatMap((node) => node.observations)
+        .find(
+          ({ properties }) =>
+            properties.api_key === "api" &&
+            properties.resolution_basis === "wrapper-substitution",
+        );
+      expect(bridge?.properties).toMatchObject({
+        members: ["keep"],
+        unknown_members: 0,
+      });
+      expect(application.summary.exposed_api_members).toBe(1);
+      const entries = application.graph.nodes
+        .flatMap((node) => node.observations)
+        .filter(({ properties }) => properties.step_kind === "exposure")
+        .map(({ properties }) => properties.entry);
+      expect(entries).toContain("api.keep");
+      expect(entries).not.toContain("api.missing");
+    },
+  );
+
+  cliTest(
     `retains explicit nested contextBridge members after an unknown spread through ${surface}`,
     async ({ cli }) => {
       const connection =
-        surface === "stdio MCP" ? await connectLocalToolsMcp() : undefined;
+        surface === "stdio MCP" ? await sharedMcp() : undefined;
       const analyzeBridge = async (api: string) => {
         const root = await createTestTempDirectory(
           "rea-electron-spread-bridge-members-",
@@ -664,7 +745,9 @@ for (const surface of ["CLI", "stdio MCP"] as const) {
           contextBridge.exposeInMainWorld("direct", { d: () => ipcRenderer.send("direct:d") });
           named("label", globalThis.bridgeName);`,
       });
-      const application = await analyzeJavaScriptDirectory(surface, cli, root);
+      const application = await analyzeJavaScriptDirectory(surface, cli, root, {
+        mcpCall: surface === "stdio MCP" ? (await sharedMcp()).call : undefined,
+      });
       const bridges = application.graph.nodes
         .filter((node) => node.kind === "context-bridge-api")
         .flatMap((node) => node.observations)
@@ -706,8 +789,6 @@ for (const surface of ["CLI", "stdio MCP"] as const) {
             unknown_members: 0,
             resolution_basis: "direct-syntax",
           },
-          // The traced invocation with an unresolved key stays unknown rather
-          // than lending its members to a resolved key.
           {
             api_key: null,
             api_key_expression: "key",
@@ -853,11 +934,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     const { graph } = application;
     const joins = graph.edges.filter(
       (edge) =>
@@ -907,11 +987,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode, output.stderr).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     expect(application.summary.ipc.paired_renderer_transmissions).toBe(0);
     expect(
       application.summary.ipc.ambiguous_renderer_transmissions,
@@ -935,18 +1014,16 @@ cliTest(
     });
     expect(candidateJoin?.evidence.limitations?.length).toBeGreaterThan(0);
 
-    // A known second handler is not merely a hidden-coverage uncertainty.
     await writeFile(
       join(root, "main.cjs"),
       'const e=require("electron"); e.ipcMain.on("shared:run", () => {}); e.ipcMain.on("shared:run", () => {});',
     );
     const competing = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(competing.exitCode, competing.stderr).toBe(0);
-    const { normalized_result: competingApplication } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(competing.json);
+    const competingApplication = parseApplicationResult(competing.json);
     expect(
       competingApplication.graph.edges.some(
         (edge) =>
@@ -973,11 +1050,10 @@ cliTest(
     });
     const output = await cli.run({
       arguments: ["analyze-javascript-application", root, "--json"],
+      environment: silentCliEnv,
     });
     expect(output.exitCode).toBe(0);
-    const { normalized_result: application } = z
-      .object({ normalized_result: javascriptApplicationAnalysisResultSchema })
-      .parse(output.json);
+    const application = parseApplicationResult(output.json);
     const observations = application.graph.nodes.flatMap(
       (node) => node.observations,
     );
@@ -1210,8 +1286,6 @@ cliTest.for(["CLI", "stdio MCP"] as const)(
         load(9);
         ${name === "outer-patch-after" ? "Object.defineProperty=()=>{};" : ""}
       })();`;
-        // Node executes only this test-owned fixture with a recording Electron
-        // substitute: an independent descriptor-semantics oracle, not provider proof.
         const channels: string[] = [];
         const run = () =>
           runInNewContext(
@@ -1241,8 +1315,7 @@ cliTest.for(["CLI", "stdio MCP"] as const)(
       }),
     );
     await writeFixtureFiles(root, files);
-    const connection =
-      surface === "stdio MCP" ? await connectLocalToolsMcp() : undefined;
+    const connection = surface === "stdio MCP" ? await sharedMcp() : undefined;
     if (connection !== undefined) {
       const failure = await connection.call("analyze_javascript_application", {
         input_path: join(root, "absent"),
@@ -1271,8 +1344,6 @@ cliTest.for(["CLI", "stdio MCP"] as const)(
       terminals.map(({ properties }) => properties.channel).sort(),
     ).toEqual(
       descriptorCases
-        // A factory with a later global patch can run repeatedly: its native
-        // intrinsic is unknown even though this test invokes it only once.
         .filter(([, , sends, , admitted = sends]) => admitted)
         .map(([name]) => `${name}:copy`)
         .sort(),

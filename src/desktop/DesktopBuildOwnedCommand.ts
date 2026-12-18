@@ -1,8 +1,11 @@
+import { capturedProviderOutput } from "../process/capturedProviderOutput.js";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 
-import type { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import {
+  type ArtifactResourceScope,
+  AnalysisCleanupLease,
+} from "../resources/index.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import { analysisErrorWithCancellation } from "../domain/analysisErrorCancellation.js";
 import {
@@ -14,13 +17,14 @@ import {
   runOwnedCommand,
 } from "../process/OwnedCommand.js";
 import { DarwinProcessOwnershipInspectionError } from "../process/DarwinProcessRunTokenReader.js";
-import { artifactCommandOutput } from "../process/ArtifactAnalysisResources.js";
 import {
-  AnalysisCancelledError,
   AnalysisOutputError,
+  cancelledBy,
+  carriedReason,
+  isAborted,
 } from "../domain/analysisErrorCore.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-/** Run a setup command with ownership of its entire process family and partial output. */
 export const runDesktopBuildOwnedCommand = async (input: {
   readonly command: string;
   readonly arguments: readonly string[];
@@ -141,7 +145,7 @@ export const runDesktopBuildOwnedCommand = async (input: {
         ? preparation instanceof DarwinProcessOwnershipInspectionError
           ? preparation.capturedOutput
           : undefined
-        : artifactCommandOutput(command.snapshot);
+        : capturedProviderOutput(command.snapshot);
     const reason = desktopBuildOwnedCommandReason(failure);
     const physical =
       failure instanceof AnalysisError
@@ -161,8 +165,7 @@ export const runDesktopBuildOwnedCommand = async (input: {
     if (command?.reason === "cancelled" && command.cancellation !== undefined) {
       primary =
         inspectionCancellation ??
-        new AnalysisCancelledError("setup", {
-          cause: command.cancellation.reason,
+        cancelledBy("setup", carriedReason(command.cancellation.reason), {
           diagnostics: {
             setup_failure: reason,
             command_failure: command.reason,
@@ -173,8 +176,6 @@ export const runDesktopBuildOwnedCommand = async (input: {
     } else if (inspectionCancellation !== undefined) {
       primary = inspectionCancellation;
     }
-    // Executed command cleanup is already retained with its partial outputs
-    // by retainCleanup above. Only preparation owners transfer here.
     primary =
       command === undefined || command.preparationFailure !== undefined
         ? retainProcessInspectionCleanup(
@@ -187,24 +188,17 @@ export const runDesktopBuildOwnedCommand = async (input: {
           ? primary
           : analysisErrorWithCancellation(
               primary,
-              new AnalysisCancelledError("setup", {
-                cause: command.cancellation.reason,
-              }),
+              cancelledBy("setup", carriedReason(command.cancellation.reason)),
             );
-    // This finalization checkpoint records a later caller cancellation without
-    // reclassifying the established physical command or cleanup outcome.
-    if (input.signal?.aborted)
+    if (isAborted(input.signal))
       primary = analysisErrorWithCancellation(
         primary,
-        new AnalysisCancelledError("setup", {
-          cause: input.signal.reason,
-        }),
+        cancelledBy("setup", input.signal),
       );
     throw primary;
   }
 };
 
-/** Keep the bounded command's stderr with its failure reason. */
 export const desktopBuildOwnedCommandReason = (cause: unknown): string => {
   const command = cause instanceof OwnedCommandFailure ? cause : undefined;
   const preparation = command?.preparationFailure ?? cause;
@@ -214,6 +208,6 @@ export const desktopBuildOwnedCommandReason = (cause: unknown): string => {
       ? preparation.capturedOutput?.stderr.trim()
       : undefined) ??
     "";
-  const message = cause instanceof Error ? cause.message : String(cause);
+  const message = errorMessage(cause);
   return stderr === "" ? message : `${message}: ${stderr.slice(-2000)}`;
 };

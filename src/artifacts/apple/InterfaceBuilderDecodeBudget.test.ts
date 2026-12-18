@@ -6,8 +6,7 @@ import { buildBinary } from "plist";
 import { describe, expect, it } from "vitest";
 
 import { analyzeInterfaceBuilderBundle } from "./InterfaceBuilderAnalysis.js";
-import { interfaceBuilderDecodeBudgetFailure } from "./InterfaceBuilderDecodeBudget.js";
-import { preflightPropertyListDecode } from "./PropertyListDecodeBudget.js";
+import { preflightPropertyListDecode } from "../../domain/apple/propertyListDecodeBudget.js";
 import { parseXmlPropertyList } from "../../domain/propertyListKeys.js";
 import { createTestTempDirectory } from "../../../tests/fixtures/temporaryDirectory.js";
 import {
@@ -128,7 +127,6 @@ describe("inert XML declaration examples in Interface Builder archives", () => {
         undefined,
         {
           budget: "the aggregate Interface Builder decode budget",
-          fail: interfaceBuilderDecodeBudgetFailure,
         },
       ),
     ).toThrow(
@@ -151,7 +149,6 @@ describe("inert XML declaration examples in Interface Builder archives", () => {
           undefined,
           {
             budget: "the aggregate Interface Builder decode budget",
-            fail: interfaceBuilderDecodeBudgetFailure,
           },
         ),
       ).not.toThrow();
@@ -227,7 +224,6 @@ it("retains explicit date uncertainty for an overlapping binary plist object", a
       "com.apple.ibtool.document.classes": {},
     }),
   );
-  // The fixture date is 978307200 seconds before the 2001 plist epoch.
   const encodedDate = Buffer.alloc(9);
   encodedDate[0] = 0x33;
   encodedDate.writeDoubleBE(-978307200, 1);
@@ -242,7 +238,6 @@ it("retains explicit date uncertainty for an overlapping binary plist object", a
   }
   if (dataObjectId === undefined)
     throw new Error("fixture lost its empty data");
-  // Keep both objects reachable through a recognized archive while sharing source bytes.
   bytes.writeDoubleBE(0.0005, dateOffset + 1);
   bytes[dateOffset + 2] = 0x40;
   writeBinaryPlistObjectOffset(bytes, table, dataObjectId, dateOffset + 2);
@@ -349,6 +344,26 @@ describe("binary Interface Builder plist dates", () => {
     expect(JSON.stringify(result)).not.toContain("2001-01-01T00:00:00.100Z");
     expect(result.limitations.join("\n")).toContain(
       "binary plist date marker 0x30 is invalid",
+    );
+  });
+
+  it("reports a reference cycle as an invalid archive, not a budget omission", async () => {
+    const trailer = Buffer.alloc(32);
+    trailer[6] = 1;
+    trailer[7] = 1;
+    trailer.writeBigUInt64BE(1n, 8);
+    trailer.writeBigUInt64BE(10n, 24);
+    const cycle = Buffer.concat([
+      Buffer.from("bplist00"),
+      Buffer.from([0xa1, 0x00, 0x08]),
+      trailer,
+    ]);
+    const result = await nib(cycle, "cycle");
+    expect(result.limitations.join("\n")).toContain(
+      "Panel.nib: binary plist object references form a cycle",
+    );
+    expect(JSON.stringify(result)).not.toContain(
+      "aggregate_decode_budget_exhausted",
     );
   });
 

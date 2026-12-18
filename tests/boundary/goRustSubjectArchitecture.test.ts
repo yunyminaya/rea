@@ -38,8 +38,10 @@ it.each([
       const result = await service.inspect({ path });
       if (!result.ok) throw result.error;
       expect(result.value.subject).toMatchObject({
-        architecture: canonical,
-        digest: { sha256: createHash("sha256").update(bytes).digest("hex") },
+        identity: {
+          architecture: canonical,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        },
       });
       expect(result.value.normalized_result).toMatchObject({
         architecture: local,
@@ -93,8 +95,6 @@ it("refuses a Go or Rust report whose slice does not answer the requested archit
         }),
     },
   ];
-  // A reader that returns another slice than the request names is refused:
-  // the arm64 slice for arm64e, or a slice of another CPU family.
   for (const { path, service } of targets) {
     for (const [requested, read, accepted] of [
       ["arm64e", "arm64e", true],

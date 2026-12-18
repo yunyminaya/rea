@@ -35,7 +35,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 import { createCli } from "../../src/cli.js";
-import { CLI_COMMANDS } from "../../src/cliCommandNames.js";
+import { cliCommandFor } from "../../src/contracts/cliCommandNames.js";
 import { BYTE_ENTROPY_PROVIDER } from "../../src/domain/investigationProviders.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 
@@ -45,15 +45,13 @@ afterEach(async () => {
   closeState.failures = 0;
   closeState.attempts = 0;
   process.exitCode = exitCode;
-  // Injected failures leave the real descriptor open; release it before the
-  // fixture directory is removed.
   await Promise.all(closeState.release.splice(0).map((close) => close()));
 });
 
 const inspect = async (path: string): Promise<unknown> => {
   let stdout = "";
   await createCli({}).serve(
-    [CLI_COMMANDS.inspectByteEntropy, path, "--format", "json"],
+    [cliCommandFor("inspect_byte_entropy"), path, "--format", "json"],
     {
       env: {},
       stdout: (text) => {
@@ -92,11 +90,10 @@ it.each([
       code: "cleanup_incomplete",
       details: {
         cleanup: "incomplete",
-        // The completed observation survives the cleanup failure at the top.
         partial_observation: {
           provider: { id: BYTE_ENTROPY_PROVIDER.id },
           subject: {
-            digest: {
+            identity: {
               sha256: createHash("sha256").update(content).digest("hex"),
             },
           },

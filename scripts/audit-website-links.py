@@ -3,17 +3,21 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from html.parser import HTMLParser
+from http.client import HTTPException, InvalidURL
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 
+import idna
+
 from website import authored_markdown
+from website_references import URL_EDGE_SPACE, html_references, markdown_references, split_reference
 
 
 @lru_cache(maxsize=None)
@@ -25,90 +29,218 @@ def github_api(endpoint):
     return json.loads(result.stdout)
 
 
+class InvalidLink(ValueError):
+    """The authored URL cannot identify a target."""
+
+
+class GitHubTarget(NamedTuple):
+    endpoint: str
+    raw_file: bool = False
+    release_asset: str | None = None
+
+
+def github_contents(repo, parts, raw_file=False):
+    """Resolve the ref and source path shared by raw, blob and tree URLs."""
+    namespace = None
+    if len(parts) >= 2 and parts[0] == "refs" and parts[1] in ("heads", "tags"):
+        namespace = parts[1]
+        parts = parts[2:]
+    if not parts or (raw_file and len(parts) < 2):
+        if raw_file:
+            raise InvalidLink("Raw GitHub URL needs a file path")
+        return None
+    ref = parts[0]
+    suffix = "/".join(parts)
+    if namespace or not re.fullmatch(r"[0-9a-f]{40}", ref):
+        scopes = (namespace,) if namespace else ("heads", "tags")
+        matches = []
+        for scope in scopes:
+            inventory = github_api(f"{repo}/git/matching-refs/{scope}/{quote(ref, safe='')}")
+            if not isinstance(inventory, list):
+                raise ValueError("Unexpected GitHub matching refs response")
+            prefix = f"refs/{scope}/"
+            for item in inventory:
+                full_name = item.get("ref") if isinstance(item, dict) else None
+                if not isinstance(full_name, str) or not full_name.startswith(prefix) or full_name == prefix:
+                    raise ValueError("Incomplete GitHub matching refs response")
+                name = full_name.removeprefix(prefix)
+                if suffix == name or suffix.startswith(name + "/"):
+                    matches.append(name)
+        if matches:
+            ref = max(matches, key=len)
+    path = suffix[len(ref):].removeprefix("/")
+    if raw_file and not path:
+        raise InvalidLink("Raw GitHub URL needs a file path")
+    if namespace:
+        ref = f"refs/{namespace}/{ref}"
+    endpoint = f"{repo}/contents/{quote(path, safe='/')}?ref={quote(ref, safe='')}"
+    return GitHubTarget(endpoint, raw_file=raw_file)
+
+
 def github_target(url):
-    """Resolve repository URLs, including branch names containing slashes."""
+    """Identify the endpoint and the target kind the authored route requires."""
     parts = [unquote(part) for part in url.path.strip("/").split("/")]
+    raw_file = url.hostname == "raw.githubusercontent.com"
+    if raw_file and (len(parts) < 4 or url.path.endswith("/")):
+        raise InvalidLink("Raw GitHub URL needs a repository, ref, and file path")
     if len(parts) < 2:
         return None
-    repo = f"repos/{parts[0]}/{parts[1]}"
-    if url.hostname == "raw.githubusercontent.com" and len(parts) >= 4:
-        # Raw URLs omit the blob segment; share ref/path resolution below.
-        parts = [*parts[:2], "blob", *parts[2:]]
+    if not raw_file and len(parts) == 2 and parts[0] == "apps":
+        return None
+    repo = f"repos/{quote(parts[0], safe='')}/{quote(parts[1], safe='')}"
+    if raw_file:
+        return github_contents(repo, parts[2:], raw_file=True)
     if len(parts) == 2:
-        return repo
+        return GitHubTarget(repo)
     kind = parts[2]
-    if kind in ("blob", "tree") and len(parts) >= 4:
-        ref = parts[3]
-        # GitHub uses the longest matching branch name before the source path.
-        if not re.fullmatch(r"[0-9a-f]{40}", ref):
-            references = github_api(f"{repo}/git/matching-refs/heads/{quote(ref, safe='')}")
-            references += github_api(f"{repo}/git/matching-refs/tags/{quote(ref, safe='')}")
-            suffix = "/".join(parts[3:])
-            matches = [item["ref"].split("/", 2)[2] for item in references]
-            matches = [name for name in matches if suffix == name or suffix.startswith(name + "/")]
-            if matches:
-                ref = max(matches, key=len)
-        path = "/".join(parts[3:])[len(ref):].lstrip("/")
-        return f"{repo}/contents/{quote(path, safe='/')}?ref={quote(ref, safe='')}"
+    if kind in ("blob", "tree"):
+        return github_contents(repo, parts[3:])
     if kind in ("issues", "pull") and len(parts) == 4 and parts[3].isdigit():
-        return f"{repo}/{'pulls' if kind == 'pull' else 'issues'}/{parts[3]}"
+        return GitHubTarget(f"{repo}/{'pulls' if kind == 'pull' else 'issues'}/{parts[3]}")
     if kind == "commit" and len(parts) == 4:
-        return f"{repo}/commits/{parts[3]}"
-    if kind == "releases" and len(parts) >= 5 and parts[3] in ("tag", "download"):
-        return f"{repo}/releases/tags/{quote(parts[4], safe='')}"
+        return GitHubTarget(f"{repo}/commits/{quote(parts[3], safe='')}")
+    if kind == "releases":
+        if parts[3:] == ["latest"]:
+            return GitHubTarget(f"{repo}/releases/latest")
+        if len(parts) == 6 and parts[3:5] == ["latest", "download"]:
+            return GitHubTarget(f"{repo}/releases/latest", release_asset=parts[5])
+        if len(parts) >= 5 and parts[3] == "tag":
+            tag = "/".join(parts[4:])
+        elif len(parts) >= 6 and parts[3] == "download":
+            tag = "/".join(parts[4:-1])
+        else:
+            return None
+        return GitHubTarget(
+            f"{repo}/releases/tags/{quote(tag, safe='')}",
+            release_asset=parts[-1] if parts[3] == "download" else None,
+        )
     return None
 
 
-def audit_url(item):
+class AuthoredReference(NamedTuple):
+    source: str
+    url: str
+
+
+def link_report(value, references, outcome):
+    if outcome is None:
+        return None
+    result = {"url": value, "sources": sorted({reference.source for reference in references})}
+    if any(reference.url != value for reference in references):
+        result["authored_references"] = [
+            {"source": reference.source, "url": reference.url}
+            for reference in sorted(references)
+        ]
+    return {**result, **outcome}
+
+
+def probe_url(value):
     """Classify confirmed missing links separately from blocked or unsupported probes."""
-    value, sources = item
-    result = {"url": value, "sources": sorted(set(sources))}
-    url = urlsplit(value)
+    result = {}
     try:
-        if url.hostname in ("github.com", "raw.githubusercontent.com"):
-            endpoint = github_target(url)
-            if endpoint is None:
+        url = split_reference(value)
+        if url.scheme not in ("http", "https"):
+            return None
+        host, port = url.hostname, url.port
+        authored_netloc = url.netloc
+        if not host.isascii():
+            host = idna.encode(host, uts46=True).decode("ascii")
+            userinfo, at, _ = authored_netloc.rpartition("@")
+            hostport = host if port is None else f"{host}:{port}"
+            url = url._replace(netloc=f"{userinfo}{at}{hostport}")
+    except ValueError as error:
+        return dict(result, status="broken", reason=f"Invalid URL: {error}")
+    if host in ("rea.tools", "localhost", "127.0.0.1", "::1"):
+        return None
+
+    try:
+        default_port = 443 if url.scheme == "https" else 80
+        if host in ("github.com", "raw.githubusercontent.com") and port in (None, default_port):
+            target = github_target(url)
+            if target is None:
                 return dict(result, status="unknown", reason="GitHub UI route; check in a browser")
-            data = github_api(endpoint)
-            parts = url.path.strip("/").split("/")
-            if len(parts) >= 6 and parts[2:4] == ["releases", "download"]:
-                if unquote(parts[5]) not in [asset["name"] for asset in data.get("assets", [])]:
+            data = github_api(target.endpoint)
+            if target.raw_file:
+                if isinstance(data, list):
+                    return dict(result, status="broken", reason="Raw GitHub URL points to a directory")
+                if not isinstance(data, dict):
+                    return dict(result, status="unknown", reason="Unexpected GitHub Contents response")
+                if data.get("type") == "submodule" or data.get("submodule_git_url"):
+                    return dict(result, status="broken", reason="Raw GitHub URL points to a submodule")
+            if target.release_asset is not None:
+                assets = data.get("assets") if isinstance(data, dict) else None
+                if not isinstance(assets, list):
+                    return dict(result, status="unknown", reason="Missing GitHub release asset inventory")
+                names = [asset.get("name") if isinstance(asset, dict) else None for asset in assets]
+                if target.release_asset not in names:
+                    if not all(isinstance(name, str) and name for name in names):
+                        return dict(result, status="unknown", reason="Incomplete GitHub release asset names")
                     return dict(result, status="broken", reason="Release asset is missing")
-            return dict(result, status="ok", via="gh api", endpoint=endpoint)
-        request = Request(value.split("#", 1)[0], headers={
+            return dict(result, status="ok", via="gh api", endpoint=target.endpoint)
+        if url.netloc != authored_netloc or not url.path.isascii() or not url.query.isascii():
+            def encode_match(match):
+                return quote(match[0], safe="")
+
+            empty_query = not url.query and value.partition("#")[0].endswith("?")
+            value = url._replace(
+                path=re.sub(r"[^\x00-\x7f]+", encode_match, url.path),
+                query=re.sub(r"[^\x00-\x7f]+", encode_match, url.query),
+                fragment="",
+            ).geturl()
+            if empty_query:
+                value += "?"
+        request = Request(value, headers={
             "User-Agent": "REA-Website-Verifier/1.0 (+https://github.com/morluto/rea)",
         })
         with urlopen(request, timeout=15) as response:
             return dict(result, status="ok", http_status=response.status, final_url=response.url)
     except HTTPError as error:
-        return dict(result, status="broken" if error.code in (404, 410) else "unknown", reason=str(error))
+        reason = str(error)
+        try:
+            error.close()
+        except (HTTPException, OSError) as failure:
+            reason += f"; cannot close response: {failure}"
+        return dict(result, status="broken" if error.code in (404, 410) else "unknown", reason=reason)
+    except (InvalidURL, InvalidLink) as error:
+        return dict(result, status="broken", reason=f"Invalid URL: {error}")
     except ValueError as error:
         return dict(result, status="broken" if "HTTP 404" in str(error) else "unknown", reason=str(error))
-    except (OSError, URLError, TimeoutError, subprocess.TimeoutExpired) as error:
+    except (HTTPException, OSError, URLError, TimeoutError, subprocess.TimeoutExpired) as error:
         return dict(result, status="unknown", reason=str(error))
 
 
 def external_links(root):
-    """Discover authored external links, excluding locally checked site and preview URLs."""
+    """Collect authored HTTP candidates, including malformed ones with source locations."""
     references = {}
 
     def add(value, source):
-        url = urlsplit(value)
-        if url.scheme in ("http", "https") and url.hostname not in ("rea.tools", "localhost", "127.0.0.1", "::1"):
-            references.setdefault(value, []).append(str(source.relative_to(root)))
-
-    class Links(HTMLParser):
-        def handle_starttag(self, tag, attrs):
-            for key, value in attrs:
-                if key in ("href", "src") and value:
-                    add(value, path)
+        authored = value
+        value = value.strip(URL_EDGE_SPACE)
+        if value.startswith("//") and not value.startswith("///"):
+            value = "https:" + value
+        if re.match(r"\s*https?:", value, re.IGNORECASE):
+            source_path = source.relative_to(root).as_posix()
+            references.setdefault(value, set()).add(AuthoredReference(source_path, authored))
 
     for path in sorted((root / "website/public").rglob("*.html")):
-        Links().feed(path.read_text(encoding="utf-8"))
+        for value in html_references(path.read_text(encoding="utf-8")):
+            add(value, path)
     for path in authored_markdown(root):
-        for value in re.findall(r"(?:\]\(|<)(https?://[^\s<>\)]+)", path.read_text(encoding="utf-8")):
+        for value in markdown_references(path.read_text(encoding="utf-8")):
             add(value, path)
     return references
+
+
+def audit_links(links):
+    """Probe each request URL once per audit, retaining each authored fragment in the report."""
+    requests = {value: value.partition("#")[0] for value in links}
+    targets = list(dict.fromkeys(requests.values()))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = dict(zip(targets, pool.map(probe_url, targets), strict=True))
+    return [
+        report for value, references in links.items()
+        if (report := link_report(value, references, outcomes[requests[value]])) is not None
+    ]
 
 
 def main():
@@ -117,14 +249,13 @@ def main():
     parser.add_argument("--report", type=Path, help="Write the complete JSON report outside public assets")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(audit_url, external_links(root).items()))
+    results = audit_links(external_links(root))
     if args.report:
         if args.report.resolve().is_relative_to(root / "website/public"):
             parser.error("Keep audit reports outside website/public.")
         args.report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     counts = {status: sum(item["status"] == status for item in results) for status in ("ok", "broken", "unknown")}
-    print(f"External links: {counts['ok']} reachable, {counts['broken']} missing, {counts['unknown']} need manual verification.")
+    print(f"External links: {counts['ok']} reachable, {counts['broken']} broken, {counts['unknown']} need manual verification.")
     print("GitHub checks establish target existence; external fragment IDs are not checked.")
     for item in results:
         if item["status"] != "ok":

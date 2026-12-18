@@ -22,11 +22,17 @@ returns a fresh `output_root` containing one raw file per region.
 
 A file is UF2 only when its first 512 bytes are a complete block with all three
 magic numbers: `0x0A324655` and `0x9E5D5157` at the start and `0x0AB16F30` at
-the end. A file is DfuSe only when it begins with `DfuSe` and format version 1
-and ends with a 16-byte DFU 1.1a suffix: `bcdDFU` `0x011A`, the `UFD` signature
-and `bLength` 16. The suffix CRC is not part of recognition. The file name does
-not matter, and a file with only one of the DfuSe markers stays unrecognized.
-The container formats are `uf2` and `dfuse`.
+the end.
+
+A DfuSe file of at least 27 bytes must begin with `DfuSe` and format version 1.
+It must end with a 16-byte DFU 1.1a suffix with `bcdDFU` `0x011A`, the `UFD`
+signature, and `bLength` 16. CRC verification happens during decoding.
+REA also recognizes a file shorter than 27 bytes if it ends immediately after
+the `DfuSe` signature or has version 1 after that signature. Inspection and
+extraction report it as truncated, with the available byte count and the
+27-byte minimum.
+
+Recognition uses file bytes. The container formats are `uf2` and `dfuse`.
 
 ## UF2 regions and metadata
 
@@ -40,8 +46,10 @@ never filled.
 
 Region `format_metadata` (`uf2-region`) records `family_id` (or `null`),
 `family_name`, `start_address`, `end_address`, `length`, `block_count`, and
-`first_file_block`/`last_file_block`: the zero-based positions in the file of
-the contributing blocks, not their UF2 block numbers. `family_name` is REA's
+`first_file_block`/`last_file_block`. These are the lowest and highest zero-based
+file positions of contributing blocks. Blocks in between can belong to another
+region or family. The UF2 block numbers can also differ from file order.
+`family_name` is REA's
 label, not file content. It comes from a small table copied from Microsoft's
 `uf2families.json` at commit
 [`cf3bd7f9`](https://github.com/microsoft/uf2/blob/cf3bd7f9c274b949528f8cd6a19eef2502a687d2/utils/uf2families.json),
@@ -71,14 +79,35 @@ Root `format_metadata` (`uf2`) records:
 | `region_count`, `data_bytes`, `duplicate_bytes`            | Regions, unique decoded bytes, and bytes rewritten with identical values                                               |
 
 Numbering is grouped by familyID because a bootloader ignores every field of
-another family's block, including its numbering. Within a group, a block number
-seen at several target addresses belongs to several copies of a sequence:
-esptool numbers each merged input file from 0, so inputs with equal block
-counts share a group, and each number then appears once per input. A block sent
-twice to the same address is one block. A group is complete when every number
-below its block count is present at the same count of addresses. If some numbers
-appear at more addresses than others, a copy may have lost a block, so coverage
-is unknown and a limitation names the group.
+another family's block, including its numbering. For example, esptool numbers
+each merged input file from 0, so inputs with equal block counts share a group.
+REA counts a number sent twice to the same address once for coverage. If some
+numbers appear at more addresses than others, a copy may have lost a block.
+Coverage is then unknown and a limitation names the group.
+
+Complete coverage describes the captured blocks. Even when every number appears
+at the same count of addresses, the original grouping can be unknown. With
+blocks numbered `0, 0, 1, 1` at four consecutive locations, either block 0 can
+pair with either block 1. REA reports one contiguous region and warns about the
+reuse even though `ambiguous_numbering_group_count` is zero. Check the source
+layout before treating that region as a single program. A repeated number at
+different flash addresses can also appear in a partial sequence. In that case
+the warning accompanies the missing-block report.
+
+Separate numbering sequences can also share one region. For example, a
+standalone block followed by a two-block sequence at adjacent addresses gives
+one extracted file. REA names the first pair with different block counts in an
+address space or standalone blocks at distinct addresses. Only nonempty,
+validly numbered main-flash payloads count for these warnings. Recognized
+RP2350-E10 preamble blocks and identical resends at the same address do not
+trigger them. The warnings leave coverage and extracted bytes unchanged.
+
+Raspberry Pi picotool deliberately prepends one RP2350-E10 workaround block
+whose number is 0 and declared block count is 2. Blocks matching picotool's
+[`check_abs_block`](https://github.com/raspberrypi/picotool/blob/2041936441b48a3cc53ae3da9e805229fe8f4e18/elf2uf2/elf2uf2.cpp#L139-L150)
+are complete on their own. The reader preserves their bytes and payload regions
+and explains this exception in a limitation. A group containing an ordinary
+absolute block still needs its declared block numbers.
 
 ## UF2 facts, limitations and failures
 
@@ -191,12 +220,14 @@ reader's region streams, cancellation and close behavior.
 
 ## Analyzing a region
 
-Inventory does not establish the CPU, byte order or memory map, or an entry
-point. To disassemble a region, extract it and open the region file with
-`open_binary` using format `raw-binary`, an architecture you choose, and
-`entry_point` set to the region start address; raw-binary maps file offset 0 at
-`entry_point`. Each region is opened separately, so references between regions
-are not resolved.
+Select the UF2 family or DfuSe target and use `extract_artifact` with the
+desired `occurrence_ids`. Two targets can share an address. A region may
+hold only data, such as DfuSe option bytes.
+
+For suspected code, follow the [region analysis steps](hex-records.md#analyzing-a-region).
+Confirm the CPU, mapping and entry independently. The default raw loader
+starts analysis at file offset zero. For a [Cortex-M image](providers/raw-binary.md#arm-m-profile-images)
+with a header, give the vector table address separately to derive Reset.
 
 ## Verification
 

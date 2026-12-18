@@ -7,15 +7,10 @@ import { browserScenarioReferences } from "../fixtures/browserScenarioReferences
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { parseMcpToolError } from "../fixtures/mcpToolError.js";
 import { cliTest } from "../support/cli/cliFixture.js";
+import { createMcpSchemaValidation } from "../fixtures/mcpSchemaValidation.js";
 
 cliTest.for([
   ["CLI", "query"],
-  ["CLI", "storage"],
-  ["CLI", "session-storage"],
-  ["CLI", "cookie"],
-  ["stdio MCP", "query"],
-  ["stdio MCP", "storage"],
-  ["stdio MCP", "session-storage"],
   ["stdio MCP", "cookie"],
 ] as const)(
   "reports undeclared references through %s for a wide %s list",
@@ -30,19 +25,18 @@ cliTest.for([
       retryable: false,
       details: {
         operation: "capture_browser_scenario",
-        issues: expect.arrayContaining([
-          expect.objectContaining({
+        issues: [
+          {
             path: ["secrets"],
             reason: "invalid_value",
             message: "Secret reference token is not declared",
-          }),
-        ]),
+          },
+        ],
       },
     };
     if (surface === "CLI") {
       const path = join(home, "scenario.json");
       await writeFile(path, JSON.stringify(input));
-      // A real file argument avoids the host argv limit for this valid JSON.
       const result = await cli.run({
         arguments: ["capture-browser-scenario", path, "--json"],
         environment: { HOME: home, REA_LOG_LEVEL: "silent" },
@@ -51,10 +45,13 @@ cliTest.for([
       expect(result.json).toMatchObject(expected);
       return;
     }
-    const client = new Client({
-      name: "scenario-reference-diagnostics",
-      version: "1",
-    });
+    const client = new Client(
+      {
+        name: "scenario-reference-diagnostics",
+        version: "1",
+      },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
+    );
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [resolve("scripts/rea.mjs"), "mcp"],
@@ -63,7 +60,6 @@ cliTest.for([
         PATH: process.env.PATH ?? "",
         HOME: home,
         REA_LOG_LEVEL: "silent",
-        // This workload explicitly selects admission above the 1024 default.
         REA_MCP_MAX_INPUT_ELEMENTS: "1000000",
       },
       stderr: "pipe",

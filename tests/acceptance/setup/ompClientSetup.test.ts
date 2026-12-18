@@ -5,7 +5,6 @@ import { expect } from "vitest";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 
-// Match native profile rules, including reserved names on POSIX.
 for (const [variable, profile] of [
   ["OMP_PROFILE", "Bad Name"],
   ["OMP_PROFILE", "../escape"],
@@ -69,13 +68,22 @@ for (const [variable, profile] of [
           registrations: expect.arrayContaining([
             expect.objectContaining({
               client: "omp",
-              state: "invalid",
+              state: "unknown",
+              command: [],
+              command_identity: "unknown",
               remediation: expect.stringContaining(
                 "Windows reserved device name",
               ),
             }),
           ]),
         },
+        scope_checks: expect.arrayContaining([
+          expect.objectContaining({
+            name: "registration:omp",
+            ok: false,
+            classification: "unknown",
+          }),
+        ]),
       });
       const unrelated = await run(
         ["setup", "--client", "qwen_code", "--yes", "--json"],

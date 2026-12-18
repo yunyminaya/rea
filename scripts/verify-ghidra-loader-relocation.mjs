@@ -2,9 +2,8 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { sha256 as digest } from "./lib/conformance-fixtures.mjs";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -14,9 +13,13 @@ import {
   spawnOwnedProviderProcess,
 } from "../dist/process/ProviderProcess.js";
 import { cleanupOwnedProcessGroup } from "../dist/process/ProcessOwnership.js";
-import { inspectVerifierGhidraInstallation } from "./lib/ghidra-installation-inspection.mjs";
-import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
+import { ghidraFixtureHome } from "./lib/ghidra-fixture-home.mjs";
+import { inspectVerifierGhidraFromEnvironment } from "./lib/ghidra-installation-inspection.mjs";
 import { completeVerifierRun, createVerifierRun } from "./lib/verifier-run.mjs";
+import {
+  VerifierFixture,
+  withVerifierFixture,
+} from "./lib/verifier-fixture.mjs";
 
 const exec = promisify(execFile);
 const expectedChecks = [
@@ -31,11 +34,15 @@ const expectedChecks = [
   "got_function_relocation_present",
   "got_data_relocation_present",
   "got_caller_references_loader_relocation",
+  "got_tls_relocation_present",
+  "got_tls_relocation_not_applied_by_importer",
+  "got_tls_slot_shares_applied_got_block",
   "destination_is_loaded_initialized",
   "destination_is_file_backed",
   "destination_is_non_writable",
   "destination_not_volatile_before_protection",
-  "destination_block_is_volatile",
+  "destination_data_is_volatile",
+  "got_tls_slot_data_is_volatile",
   "destination_permissions_preserved",
   "source_filebytes_unchanged",
   "evidence_limitation_represents_loader_uncertainty",
@@ -59,13 +66,7 @@ if (process.env.GHIDRA_INSTALL_DIR === undefined)
     "Set GHIDRA_INSTALL_DIR to a bring-your-own Ghidra installation.",
   );
 
-const installation = await inspectVerifierGhidraInstallation({
-  environment: process.env,
-  installDir: process.env.GHIDRA_INSTALL_DIR,
-  ...(process.env.JAVA_HOME === undefined
-    ? {}
-    : { javaHome: process.env.JAVA_HOME }),
-});
+const installation = await inspectVerifierGhidraFromEnvironment(process.env);
 assert.ok(
   installation.analyzeHeadlessPath !== null &&
     (installation.status === "available" ||
@@ -74,9 +75,11 @@ assert.ok(
 );
 
 const run = createVerifierRun();
-const workspace = await mkdtemp(
-  join(tmpdir(), "rea-ghidra-loader-relocation-"),
-);
+const workspaceFixture = await VerifierFixture.open({
+  prefix: "rea-ghidra-loader-relocation-",
+  private: false,
+});
+const workspace = workspaceFixture.path;
 const project = join(workspace, "project");
 const target = join(workspace, "rea-loader-relocation.elf");
 const provider = join(workspace, "librea-loader-provider.so");
@@ -99,11 +102,16 @@ const bridge = join(bridgeDirectory, "ReaGhidraBridge.java");
 const compiler = process.env.REA_CC ?? "cc";
 let supervisor;
 let report;
-// Owned Ghidra processes may still use the workspace until cleanup proves
-// they are gone, so the workspace is released only after that proof.
-let workspaceReleasable = true;
+workspaceFixture.releaseAfter(async () => {
+  if (supervisor === undefined) return;
+  const stopped = await supervisor.stop();
+  assert.ok(
+    stopped.status !== "incomplete",
+    `Owned Ghidra cleanup incomplete; retained ${workspace}: ${JSON.stringify(stopped)}`,
+  );
+});
 
-await withVerifierCleanup(async () => {
+await withVerifierFixture(workspaceFixture, async () => {
   await mkdir(project);
   await buildProvider(compiler, providerFixture, provider);
   await buildFixture(compiler, fixture, provider, target);
@@ -123,6 +131,7 @@ await withVerifierCleanup(async () => {
       "ReaLoaderRelocationProbe.java",
       bridge,
     ],
+    env: await ghidraFixtureHome(join(workspace, "ghidra-home")),
     runId: run.run_id,
     expectedCommand: null,
   });
@@ -165,9 +174,6 @@ await withVerifierCleanup(async () => {
   );
   assert.equal(report.decompiler_verified, true);
   assert.ok(report.checks.includes("pseudocode_does_not_use_file_constant"));
-  // Ghidra 12.1.4 shows this x86-64 copy-relocated read by name even
-  // unprotected, so the before/after difference is checked only when the
-  // baseline folds the file-backed zero.
   assert.equal(typeof report.baseline_folds_file_constant, "boolean");
   if (report.baseline_folds_file_constant)
     assert.ok(
@@ -184,22 +190,7 @@ await withVerifierCleanup(async () => {
       ? "native Ghidra baseline folded the file constant; protected pseudocode does not"
       : "native Ghidra baseline did not fold the file constant on this toolchain; protected pseudocode does not use it and GOT callers are unchanged",
   };
-}, [
-  async () => {
-    if (supervisor === undefined) return;
-    const stopped = await supervisor.stop();
-    supervisor.dispose();
-    workspaceReleasable = stopped.status !== "incomplete";
-    assert.ok(
-      workspaceReleasable,
-      `Owned Ghidra cleanup incomplete; retained ${workspace}: ${JSON.stringify(stopped)}`,
-    );
-  },
-  async () => {
-    if (workspaceReleasable)
-      await rm(workspace, { recursive: true, force: true });
-  },
-]);
+});
 
 assert.ok(report);
 console.log(
@@ -239,8 +230,4 @@ async function buildFixture(compiler, source, provider, output) {
     output,
   ];
   await exec(compiler, arguments_, { timeout: 60_000 });
-}
-
-function digest(bytes) {
-  return createHash("sha256").update(bytes).digest("hex");
 }

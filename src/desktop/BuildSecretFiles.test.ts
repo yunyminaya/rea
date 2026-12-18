@@ -9,10 +9,8 @@ import {
   readBuildSecretFile,
 } from "./BuildSecretFiles.js";
 
-// A made-up value, never a real credential.
 const VALUE = "e-Plum7-Kite-Throwaway-42";
 
-/** A secrets folder holding `files` by handle, each written with its mode. */
 const folder = async (
   files: Readonly<Record<string, { text: string; mode: number }>>,
 ) => {
@@ -34,17 +32,15 @@ const refusal = async (directory: string, handle: string) => {
 
 describe("build secret files", () => {
   it("keeps secrets under the XDG config folder, or ~/.config without one", () => {
-    expect(buildSecretsDirectory({ XDG_CONFIG_HOME: "/cfg", HOME: "/h" })).toBe(
-      "/cfg/rea/build-secrets",
-    );
-    expect(buildSecretsDirectory({ XDG_CONFIG_HOME: "cfg", HOME: "/h" })).toBe(
+    expect(
+      buildSecretsDirectory({ XDG_CONFIG_HOME: "/cfg", HOME: "/h" }, "linux"),
+    ).toBe("/cfg/rea/build-secrets");
+    expect(
+      buildSecretsDirectory({ XDG_CONFIG_HOME: "cfg", HOME: "/h" }, "linux"),
+    ).toBe("/h/.config/rea/build-secrets");
+    expect(buildSecretsDirectory({ HOME: "/h" }, "linux")).toBe(
       "/h/.config/rea/build-secrets",
     );
-    expect(buildSecretsDirectory({ HOME: "/h" })).toBe(
-      "/h/.config/rea/build-secrets",
-    );
-    // An absolute XDG_CONFIG_HOME decides the folder without consulting the
-    // host account, which a Unix UID without a passwd entry cannot answer.
     expect(buildSecretsDirectory({ XDG_CONFIG_HOME: "/cfg" }, "linux")).toBe(
       "/cfg/rea/build-secrets",
     );
@@ -54,6 +50,11 @@ describe("build secret files", () => {
     const directory = await folder({
       master: { text: `${VALUE}\n`, mode: 0o600 },
       crlf: { text: `${VALUE}\r\n`, mode: 0o400 },
+      bom: { text: `﻿${VALUE}\n`, mode: 0o600 },
+    });
+    expect(await readBuildSecretFile(directory, "bom")).toEqual({
+      ok: true,
+      value: VALUE,
     });
     expect(await readBuildSecretFile(directory, "master")).toEqual({
       ok: true,

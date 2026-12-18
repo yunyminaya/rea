@@ -42,7 +42,7 @@ import {
   DarwinProcessOwnershipInspectionError,
 } from "../../src/process/DarwinProcessRunTokenReader.js";
 import { NativeMacOSProvider } from "../../src/native/NativeMacOSProvider.js";
-import { XcrunCommandRunner } from "../../src/native/CommandRunner.js";
+import { XcrunCommandRunner } from "../../src/providers/NativeCommandRunner.js";
 import { nativeMachoTargetForFile } from "../fixtures/nativeCommands.js";
 import { GhidraClient } from "../../src/ghidra/GhidraClient.js";
 import { GhidraHeadlessLauncher } from "../../src/ghidra/GhidraLauncher.js";
@@ -99,7 +99,6 @@ setInterval(() => {}, 1000);
   return { reader, readyPath: join(directory, "ready") };
 };
 
-// Preserve an early operation outcome instead of reporting only a missing file.
 const waitForCompilerReady = async (
   readyPath: string,
   pending: Promise<unknown>,

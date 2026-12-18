@@ -16,8 +16,8 @@ import { scanArtifactInventory } from "../../fixtures/artifactInventory.js";
 import type {
   ArtifactEntry,
   ArtifactReader,
-} from "../../../src/artifacts/ArtifactReader.js";
-import { writeJavaScriptArtifactFixture } from "../../fixtures/javascriptArtifactApplication.js";
+} from "../../../src/resources/ArtifactReader.js";
+import { fixtureDirectory } from "../../fixtures/javascriptArtifactApplication.js";
 
 it("reads local source maps as part of static artifact analysis", async () => {
   const root = await fixtureDirectory();
@@ -427,7 +427,7 @@ it("rejects traversal from a production reader seam and malformed ASAR container
     reconstructJavaScriptArtifact({ input_path: malformed }),
   ).rejects.toMatchObject({
     name: "ArtifactReaderFailure",
-    reason: "format",
+    reason: "unsupported",
   });
 });
 
@@ -486,9 +486,3 @@ class TraversalReader implements ArtifactReader {
     return [];
   }
 }
-
-const fixtureDirectory = async (): Promise<string> => {
-  const root = await createTestTempDirectory("rea-javascript-artifact-");
-  await writeJavaScriptArtifactFixture(root);
-  return root;
-};

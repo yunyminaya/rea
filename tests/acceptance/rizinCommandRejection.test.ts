@@ -17,11 +17,14 @@ interface Outcome {
   readonly command: string;
   readonly stdout: string;
   readonly stderr: string;
-  /** Expected completion and the refusal the limitation must name. */
   readonly refused?: RegExp;
+  readonly refusal?: {
+    readonly reason: string;
+    readonly command: string | null;
+    readonly line: string;
+  };
 }
 
-// Captured from the official Rizin 0.9.1 static Linux build on /usr/bin/true.
 const outcomes: readonly Outcome[] = [
   {
     command: "axffj",
@@ -29,13 +32,22 @@ const outcomes: readonly Outcome[] = [
     stderr:
       "ERROR: Command 'axffj' does not exist.\nERROR: Displaying the help of command 'axf'.\n\nERROR: Usage: axf[jq]   # List xrefs from current seek\n",
     refused: /unknown command "axffj"/u,
+    refusal: {
+      reason: "unknown_command",
+      command: "axffj",
+      line: "ERROR: Command 'axffj' does not exist.",
+    },
   },
   {
-    // Rizin runs the statements before a refusal and skips the rest.
     command: "%v 1; zz; %v 2",
     stdout: "0x1\n",
     stderr: "ERROR: Command 'zz' does not exist.\n",
     refused: /unknown command "zz"/u,
+    refusal: {
+      reason: "unknown_command",
+      command: "zz",
+      line: "ERROR: Command 'zz' does not exist.",
+    },
   },
   {
     command: "%v 1; afl 1 2; %v 2",
@@ -43,6 +55,11 @@ const outcomes: readonly Outcome[] = [
     stderr:
       "ERROR: Wrong number of arguments passed to `afl`, see its help with `afl?`\n\nERROR: Usage: afl[?]   # List functions\n",
     refused: /wrong argument count for "afl"/u,
+    refusal: {
+      reason: "wrong_argument_count",
+      command: "afl",
+      line: "ERROR: Wrong number of arguments passed to `afl`, see its help with `afl?`",
+    },
   },
   {
     command: "pd 1 @ nosuch",
@@ -50,20 +67,28 @@ const outcomes: readonly Outcome[] = [
     stderr:
       "ERROR: core: Invalid address (nosuch)\nERROR: core: Error while executing command: pd 1 @ nosuch\n",
     refused: /an invalid statement/u,
+    refusal: {
+      reason: "invalid_statement",
+      command: null,
+      line: "ERROR: core: Error while executing command: pd 1 @ nosuch",
+    },
   },
   {
     command: "?e",
     stdout: "",
     stderr: "ERROR: core: Error while parsing command: `?e`\n",
     refused: /input that failed to parse/u,
+    refusal: {
+      reason: "parse_failure",
+      command: null,
+      line: "ERROR: core: Error while parsing command: `?e`",
+    },
   },
-  // A command that ran and reported its own failure is not a shell refusal.
   {
     command: "afxj",
     stdout: "",
     stderr: "ERROR: No function found in 0x000023d0.\n",
   },
-  // Refusal text on stdout is command output, not a Rizin diagnostic.
   {
     command: "echo refusal",
     stdout: "ERROR: Command 'axffj' does not exist.\n",
@@ -79,7 +104,14 @@ const expectClassified = (raw: unknown, outcome: Outcome): void => {
     exit_code: 0,
     completion_status: outcome.refused === undefined ? "complete" : "rejected",
   });
-  expect(evidence.raw_result).toEqual(evidence.normalized_result);
+  expect(evidence.raw_result).toBeNull();
+  if (outcome.refusal === undefined)
+    expect(evidence.normalized_result).not.toHaveProperty("refusal");
+  else
+    expect(evidence.normalized_result).toHaveProperty(
+      "refusal",
+      outcome.refusal,
+    );
   const refusals = evidence.limitations.filter((limitation) =>
     limitation.startsWith("Rizin refused "),
   );
@@ -98,7 +130,6 @@ cliTest.skipIf(process.platform === "win32")(
     const provider = join(root, "rizin-fixture");
     const artifact = join(root, "artifact.bin");
     await writeFile(artifact, "caller-selected inert artifact");
-    // A Node script replays recorded Rizin output; it is not Rizin.
     await writeFile(
       provider,
       `#!${process.execPath}\n` +
@@ -110,8 +141,6 @@ cliTest.skipIf(process.platform === "win32")(
     await chmod(provider, 0o755);
     const environment = { REA_RIZIN_COMMAND: provider };
     const { call } = await connectLocalToolsMcp(environment);
-    // Both adapters share the service's classification; the CLI checks one
-    // refusal and one command diagnostic.
     for (const outcome of [outcomes[0]!, outcomes[5]!]) {
       const response = await cli.run({
         arguments: [
@@ -138,7 +167,6 @@ cliTest.skipIf(process.platform === "win32")(
   },
 );
 
-// Real-provider gate: runs the Rizin found on PATH and skips without one.
 const rizin = (() => {
   try {
     const path = execFileSync("which", ["rizin"], { encoding: "utf8" }).trim();

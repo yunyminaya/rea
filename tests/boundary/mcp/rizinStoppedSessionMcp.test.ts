@@ -1,12 +1,11 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { rizinDebugMcpServer } from "../../fixtures/debuggerMcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { McpServer } from "@modelcontextprotocol/server";
 import { expect, it } from "vitest";
 
 import { closeVerifierResources } from "../../../scripts/lib/verifier-cleanup.mjs";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { silentLogger } from "../../../src/logger.js";
-import { registerRizinDebugTools } from "../../../src/server/registerRizinDebugTools.js";
 import { createToolResultDelivery } from "../../../src/server/toolResult.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { validateDebuggerStatusResponse } from "../../support/reverseDebuggerMcpTestHelpers.js";
@@ -15,12 +14,12 @@ import {
   createRizinTestManager,
   rizinTestInferiorTty,
 } from "../providers/RizinTestInferiorTty.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 const test = it.skipIf(process.platform === "win32");
 
 const LIMIT_REASON = "Rizin command output exceeded the 8 byte command limit.";
 
-// The injected stream simulates Rizin's NUL-framed protocol; it is not Rizin.
 test.each([
   { cleanupRetry: false, command: "noisy", reason: LIMIT_REASON },
   { cleanupRetry: true, command: "noisy", reason: LIMIT_REASON },
@@ -49,26 +48,30 @@ test.each([
       { REA_DEBUGGER_MAX_COMMAND_OUTPUT_BYTES: "8" },
       {
         spawnProcess: injected.spawnProcess,
-        // The injected stream has no OS process; detach through the protocol.
         stopProcess: async (session) => {
           stops += 1;
           if (cleanupRetry && stops === 1)
-            return { status: "incomplete", reason: "injected stop pending" };
-          if (session.exited) return { status: "already_exited" };
+            return {
+              status: "incomplete",
+              code: "stop-failed",
+              reason: "injected stop pending",
+            };
+          if (session.exited)
+            return {
+              status: "already_exited",
+              inferior: { state: "none_observed" },
+            };
           await session.detachInferior?.();
           injected.control.exit();
-          return { status: "stopped" };
+          return { status: "stopped", inferior: { state: "none_observed" } };
         },
       },
     );
-    const server = new McpServer({ name: "rizin-stopped", version: "1" });
-    registerRizinDebugTools(
-      server,
-      manager,
-      silentLogger,
-      createToolResultDelivery(undefined),
+    const server = rizinDebugMcpServer("rizin-stopped", manager);
+    const client = new Client(
+      { name: "rizin-stopped", version: "1" },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
     );
-    const client = new Client({ name: "rizin-stopped", version: "1" });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     const call = (name: string, arguments_: Record<string, string>) =>
@@ -84,7 +87,7 @@ test.each([
       ).outputSchema.parse(
         (
           await call("start_rizin_debug_session", {
-            path: "fixture.bin",
+            path: "/tmp/fixture.bin",
             inferior_tty: await rizinTestInferiorTty(),
           })
         ).structuredContent,
@@ -95,13 +98,12 @@ test.each([
         command,
       });
       if (cleanupRetry)
-        expect(parseMcpToolError(stopping).error.code).toBe(
-          "cleanup_incomplete",
-        );
+        expect(parseMcpToolError(stopping).error).toMatchObject({
+          code: "cleanup_incomplete",
+          details: { diagnostics: { debugger_cleanup: "stop-failed" } },
+        });
       else expect(stopping.isError).not.toBe(true);
 
-      // The next call retries retained cleanup first, then refuses the
-      // command with the retained diagnosis instead of an argument error.
       const later = parseMcpToolError(
         await call("rizin_debug_command", { session_id, command: "dr" }),
       ).error;
@@ -133,7 +135,6 @@ test.each([
       expect(
         (await call("close_rizin_debug_session", { session_id })).isError,
       ).not.toBe(true);
-      // A released ID is unknown, which differs from a retained stopped session.
       expect(
         parseMcpToolError(
           await call("rizin_debug_command", { session_id, command: "dr" }),

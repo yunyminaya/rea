@@ -12,6 +12,7 @@ import { createTestBinarySession } from "../fixtures/binarySession.js";
 import { writeOrderedZip } from "../fixtures/artifactEntryOrder.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
+import { createMcpSchemaValidation } from "../fixtures/mcpSchemaValidation.js";
 
 const connect = async (environment: NodeJS.ProcessEnv) => {
   const session = createTestBinarySession(() => {
@@ -25,7 +26,10 @@ const connect = async (environment: NodeJS.ProcessEnv) => {
       javascriptRecovery: createJavaScriptRecoveryProvider(environment),
     },
   );
-  const client = new Client({ name: "composition-parity", version: "1" });
+  const client = new Client(
+    { name: "composition-parity", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   onTestFinished(async () => {
     await closeVerifierResources([
       () => client.close(),
@@ -170,8 +174,6 @@ cliTest.skipIf(process.platform !== "linux")(
       cwd: root,
       environment: { REA_LOG_LEVEL: "silent" },
     });
-    // A relative path must pass input validation and reach the provider,
-    // which reports the missing firmware engine — not a validation error.
     expect(cliResult.exitCode).toBe(1);
     expect(cliResult.json).toMatchObject({ code: "capability_unavailable" });
   },
@@ -319,8 +321,6 @@ cliTest.skipIf(process.platform === "win32")(
         },
       ],
     });
-    // The same provider/request now passes timeout validation and reaches the
-    // deliberately absent JAR prerequisite. No engine launch is simulated.
     expect(await inspect()).toMatchObject({
       code: "capability_unavailable",
       details: {

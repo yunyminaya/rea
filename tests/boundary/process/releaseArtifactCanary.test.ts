@@ -1,3 +1,4 @@
+import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import {
   copyFile,
   cp,
@@ -17,9 +18,7 @@ import { resolveSwiftcCompileTimeoutMs } from "../../../src/process/DarwinProces
 const preparationBudget =
   process.platform === "darwin" ? resolveSwiftcCompileTimeoutMs() : 0;
 
-async function prepareController(controller: string, version: string) {
-  // The verifier loads its production-owned TypeScript source graph at runtime.
-  // Keep that graph in the isolated controller so imports cannot drift from a hand-maintained list.
+async function prepareController(controller: string) {
   await mkdir(join(controller, "scripts"), { recursive: true });
   await copyFile(
     "scripts/verify-release-artifact.mjs",
@@ -36,10 +35,7 @@ async function prepareController(controller: string, version: string) {
     recursive: true,
     filter: (source) => !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(source),
   });
-  await writeFile(
-    join(controller, "package.json"),
-    JSON.stringify({ name: "rea-agents", version, type: "module" }),
-  );
+  await copyFile("package.json", join(controller, "package.json"));
   await symlink(
     resolve("node_modules"),
     join(controller, "node_modules"),
@@ -47,7 +43,6 @@ async function prepareController(controller: string, version: string) {
   );
 }
 
-// Release rehearsal runs on Linux; the npm process adapter is also exercised on macOS.
 processTest.skipIf(process.platform === "win32")(
   "fails without declared runtime, then rehearses an installed tarball and rejects catalog drift",
   { timeout: Math.min(2_147_483_647, 3 * preparationBudget + 210_000) },
@@ -73,7 +68,7 @@ processTest.skipIf(process.platform === "win32")(
         tools,
         reply: await harness.client.callTool(
           { name: "binary_session", arguments: {} },
-          { toolDefinition: sessionDefinition },
+          { toolDefinition: withCanonicalOutputSchema(sessionDefinition) },
         ),
       };
     } finally {
@@ -87,6 +82,7 @@ processTest.skipIf(process.platform === "win32")(
         version,
         type: "module",
         files: ["scripts"],
+        scripts: { preinstall: 'node -e "process.exit(42)"' },
       }),
     );
     await copyFile(
@@ -123,7 +119,7 @@ if (process.argv[2] === "mcp") {
       .tuple([z.object({ filename: z.string() })])
       .parse(JSON.parse(packed.stdout));
     const tarball = join(candidate, filename);
-    await prepareController(controller, version);
+    await prepareController(controller);
     const invoke = (selected = tarball) =>
       processes.run(
         process.execPath,
@@ -134,13 +130,16 @@ if (process.argv[2] === "mcp") {
         ],
         {
           cwd: controller,
+          env: { ...process.env, npm_config_allow_scripts: "rea-test-control" },
           timeoutMs: Math.min(2_147_483_647, preparationBudget + 30_000),
         },
       );
     const missing = await invoke();
     expect(missing.exitCode).toBe(1);
     expect(missing.stderr).toContain("ERR_MODULE_NOT_FOUND");
-    expect(missing.stderr).toMatch(/dist[/\\]catalogIdentity\.js/u);
+    expect(missing.stderr).toMatch(
+      /dist[/\\]contracts[/\\]catalog[/\\]catalogIdentity\.js/u,
+    );
     await symlink(
       resolve("dist"),
       join(controller, "dist"),
@@ -160,8 +159,6 @@ if (process.argv[2] === "mcp") {
         status: "verified",
         descendants: [],
       });
-    // Repack with one omitted canonical tool; the real protocol still succeeds,
-    // so only the independent release catalog assertion can reject this artifact.
     snapshot.tools.tools.pop();
     await writeFile(
       join(candidate, "scripts/reply.json"),

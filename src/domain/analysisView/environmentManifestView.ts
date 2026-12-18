@@ -1,9 +1,11 @@
+import { viewParentIdentity } from "./viewParentIdentity.js";
 import { z } from "zod";
 import type { WebNetworkCaptureRecord } from "../webNetworkCapture.js";
-import { AnalysisUnsupportedTargetError } from "../analysisErrorCore.js";
+import { unsupportedTarget } from "../analysisErrorCore.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
 import { uniqueSorted } from "../canonicalOrdering.js";
 import { err, ok, type Result } from "../result.js";
+import { distinctItems } from "../schemaConstraints.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import { ownedView, type AdmittedView } from "./analysisViewShape.js";
 import { EnvironmentManifestAccumulator } from "./EnvironmentManifestAccumulator.js";
@@ -18,14 +20,10 @@ import {
   admitScenarioCaptureParent,
   type ScenarioResponseBodyRetention,
 } from "./scenarioCaptureRecords.js";
-/** Opt-in template rules, each listed at most once; shared by every view that groups tools. */
-export const templateRulesSchema = z
-  .array(z.enum(TEMPLATE_RULES))
-  .refine((rules) => new Set(rules).size === rules.length, {
-    message: "template_rules must not repeat a rule",
-  })
-  .meta({ uniqueItems: true })
-  .default([]);
+export const templateRulesSchema = distinctItems(
+  z.array(z.enum(TEMPLATE_RULES)),
+  "template_rules must not repeat a rule",
+).default([]);
 
 export const environmentManifestViewRequestSchema = z.strictObject({
   kind: z.literal("environment-manifest"),
@@ -40,7 +38,6 @@ export const environmentManifestViewRequestSchema = z.strictObject({
     ),
 });
 
-/** The records, coverage and identity a manifest projects from, for either parent kind. */
 export interface CaptureParent {
   readonly operation:
     | "inspect_web_network_capture"
@@ -55,7 +52,6 @@ export interface CaptureParent {
   readonly artifact: { readonly path: string; readonly sha256: string | null };
 }
 
-/** HAR captures keep their own gate; a browser scenario has no captured file, so its artifact is empty. */
 const admitCaptureParent = (
   parent: AnalysisViewParent,
   viewKind: "environment-manifest" | "environment-state",
@@ -80,7 +76,6 @@ const admitCaptureParent = (
     : har;
 };
 
-/** Admit the parent, the shared and view-specific limitations, then group every retained record. */
 export const groupCaptureRecords = (
   parent: AnalysisViewParent,
   viewKind: "environment-manifest" | "environment-state",
@@ -93,21 +88,7 @@ export const groupCaptureRecords = (
 ): Result<CaptureParent, AnalysisError> => {
   const admitted = admitCaptureParent(parent, viewKind, target.accumulator);
   if (!admitted.ok) return admitted;
-  const added = addCaptureRecords(parent, admitted.value, rules, target);
-  return added.ok ? admitted : added;
-};
-
-/** Admit the shared and view-specific limitations, then group every retained record. */
-const addCaptureRecords = (
-  parent: AnalysisViewParent,
-  capture: CaptureParent,
-  rules: readonly TemplateRule[],
-  target: {
-    readonly accumulator: EnvironmentManifestAccumulator;
-    readonly noun: "manifest" | "state";
-    readonly limitations: readonly string[];
-  },
-): Result<void, AnalysisError> => {
+  const capture = admitted.value;
   const limitations = target.accumulator.addLimitations([
     ...parent.limitations,
     ...capture.limitations,
@@ -132,10 +113,9 @@ const addCaptureRecords = (
     );
     if (!added.ok) return added;
   }
-  return ok(undefined);
+  return admitted;
 };
 
-/** Create the manifest budget with its selected query names and template rules. */
 export const createEnvironmentManifestAccumulator = (
   view: AdmittedView,
 ): EnvironmentManifestAccumulator => {
@@ -151,7 +131,6 @@ export const createEnvironmentManifestAccumulator = (
       );
 };
 
-/** Project retained request lines, from a HAR or a browser scenario, into a replayable tool surface; templates are inferences. */
 export const projectEnvironmentManifestView = (
   parent: AnalysisViewParent,
   admitted: AdmittedView,
@@ -163,9 +142,10 @@ export const projectEnvironmentManifestView = (
   );
   if (view === undefined)
     return err(
-      new AnalysisUnsupportedTargetError(
+      unsupportedTarget(
         "inspect_analysis_view",
         parent.evidenceId,
+        "evidence",
         `View ${admitted.kind} is unsupported for parent operation ${parent.operation}; environment-manifest requires inspect_web_network_capture or capture_browser_scenario.`,
       ),
     );
@@ -185,9 +165,7 @@ export const projectEnvironmentManifestView = (
   return ok({
     kind: "environment-manifest" as const,
     view,
-    parent_evidence_id: parent.evidenceId,
-    parent_operation: capture.operation,
-    parent_digest: parent.evidenceId.slice(3),
+    ...viewParentIdentity(parent, capture.operation),
     artifact: { path: capture.artifact.path, sha256: capture.artifact.sha256 },
     ...manifest.value,
   });

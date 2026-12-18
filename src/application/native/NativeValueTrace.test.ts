@@ -5,7 +5,7 @@ import { executeComposedWorkflow } from "../WorkflowEvidence.js";
 import {
   createAnalysisExecution,
   type AnalysisOperationPort,
-} from "../AnalysisProvider.js";
+} from "../../ports/AnalysisProvider.js";
 import { ghidraFunctionDossier } from "../../domain/ghidraValues.fixture.js";
 import { functionDossierSchema } from "../../domain/native/functionDossier.js";
 import { jsonValueSchema } from "../../domain/jsonValue.js";
@@ -29,6 +29,12 @@ import {
   valueTraceProvider as provider,
   valueTraceSubject as subject,
 } from "./NativeValueTrace.fixture.js";
+
+const valueFlowLimits = {
+  max_operations: 3_000,
+  max_inputs_per_operation: 64,
+  max_edges: 12_000,
+};
 
 const traceNativeValues: typeof traceNativeValuesCore = async (
   source,
@@ -95,6 +101,8 @@ const analysis: AnalysisOperationPort = {
           native_value_flow: {
             available: true,
             provenance: "ghidra-high-pcode",
+            limits: valueFlowLimits,
+            limits_reached: [],
             operations: callee
               ? [node("return", "0x2000", "RETURN")]
               : [node("call", "0x1000", "CALL")],
@@ -243,6 +251,8 @@ describe("native value parameter-use node membership", () => {
     const largeFlow = {
       available: true as const,
       provenance: "ghidra-high-pcode" as const,
+      limits: valueFlowLimits,
+      limits_reached: [],
       operations: Array.from({ length: operationCount }, (_, index) => ({
         ...node(`operation-${String(index)}`, procedureAddress, "MULTIEQUAL"),
         inputs: [scalar, scalar, scalar, scalar],
@@ -261,10 +271,7 @@ describe("native value parameter-use node membership", () => {
       known_omitted_edges: 0,
       limitations: [],
     };
-    const largeDossier = {
-      ...base,
-      native_value_flow: largeFlow,
-    };
+    const largeDossier = { ...base, native_value_flow: largeFlow };
     const largeAnalysis: AnalysisOperationPort = {
       execute: async () =>
         ok(createAnalysisExecution(largeDossier, provider, { subject })),
@@ -332,6 +339,8 @@ describe("native value parameter-use node membership", () => {
           native_value_flow: {
             available: true,
             provenance: "ghidra-high-pcode",
+            limits: valueFlowLimits,
+            limits_reached: [],
             operations: [
               node("parameter:0", address, "COPY"),
               node("parameter:0#1", address, "COPY"),
@@ -507,8 +516,6 @@ describe("native value failed-callee traversal", () => {
       { source: "0x1000/bad-2", target: "0x2000" },
       { source: "0x1000/good", target: "0x3000" },
     ];
-    // A new invocation retries the failed selector: failures are not cached
-    // across traces, and successful procedure identity remains separate.
     for (let run = 0; run < 2; run++) {
       attempts.length = 0;
       const result = await traceNativeValues(port, {
@@ -533,7 +540,6 @@ describe("native value failed-callee traversal", () => {
           .filter(({ kind }) => kind === "call")
           .map(({ source, target }) => ({ source, target })),
       ).toEqual(expectedCalls);
-      // A failed callee is an explicit unknown, not a traversal budget stop.
       expect(trace).toMatchObject({
         page_truncated: false,
         traversal: { status: "complete" },
@@ -1332,7 +1338,6 @@ describe("native value traversal limits and policies", () => {
     expect(
       await traced(shared.port, { procedure: "0x1000", max_depth: 1 }),
     ).toMatchObject({ traversal: { status: "complete" }, unknowns: [] });
-    // 0x2000 reaches 0x3000 at the depth limit before the seed's own call does.
     expect(shared.analyzed).toEqual(["0x1000", "0x2000", "0x3000"]);
 
     expect(
@@ -1700,7 +1705,6 @@ const thunkPort = (dossier: ReturnType<typeof jsonValueSchema.parse>) => {
   };
   return { port, attempted };
 };
-// Rows are matched by their structured fields; the reason is any explanation.
 const externalTargetUnknown = {
   procedure: "0xc000",
   address: null,
@@ -1835,7 +1839,6 @@ describe("native value trace thunk target ordering and limits", () => {
         "0x1004": [{ destination: "0x2000", status: "direct" }],
       },
     );
-    // The thunk's own model neither contains nor calls its target.
     const thunk = thunkDossier("0x2000", [node("return", "0xc000", "RETURN")]);
     const port: AnalysisOperationPort = {
       execute: (operation, parameters) =>
@@ -1888,8 +1891,6 @@ describe("native value trace thunk target ordering and limits", () => {
               )
           : graph.port.execute(operation, parameters),
     };
-    // The def-use edge fills the budget exactly, so the call is resolved and
-    // then rejected: the target is neither an edge nor queued, so it stays unexamined.
     const result = await traceNativeValues(port, {
       procedure: "0xc000",
       max_edges: 1,

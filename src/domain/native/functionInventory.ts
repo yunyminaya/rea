@@ -12,10 +12,12 @@ import {
 } from "../native/functionBody.js";
 import { unavailableNativeFactSchema } from "./nativeFactAvailability.js";
 import { nativeSymbolOrigin } from "./nativeSymbol.js";
+import type { addressedValueSchema } from "./nativeInventory.js";
 import {
-  addressedValueSchema,
-  nativeInventoryRowsSchemas,
-} from "./nativeInventory.js";
+  listNamesFact,
+  listProceduresFact,
+  type NativeOperationFactContract,
+} from "./nativeOperationFacts.js";
 import { nativeAddressInputSchema } from "./nativeAddress.js";
 import { nativeByteReadSchema } from "./nativeByteRead.js";
 import { procedureInfoSchema } from "./procedureInfo.js";
@@ -25,9 +27,6 @@ import {
   type NativeMatchingCheckpoint,
 } from "./functionByteCoverage.js";
 
-const matchingRowsSchema = nativeInventoryRowsSchemas.names.element
-  .extend({ address: nativeAddressInputSchema })
-  .array();
 const matchingBodySchema = z.discriminatedUnion("available", [
   unavailableNativeFactSchema,
   availableFunctionBodySchema.safeExtend({
@@ -67,6 +66,21 @@ const sourcePayload = <Output>(
 
 type Body = z.infer<typeof functionBodySchema>;
 type AddressedValue = z.infer<typeof addressedValueSchema>;
+
+const rowAddressesSchema = z.array(
+  z.object({ address: nativeAddressInputSchema }),
+);
+const matchingRows = (
+  contract: NativeOperationFactContract<string, AddressedValue[]>,
+  input: unknown,
+): AddressedValue[] => {
+  const rows = sourcePayload(contract.schema, input);
+  const addresses = sourcePayload(rowAddressesSchema, rows);
+  return rows.map((row, index) => ({
+    ...row,
+    address: addresses[index]!.address,
+  }));
+};
 
 export interface MatchingFunction {
   readonly member: NativeFunctionMatchMember;
@@ -134,7 +148,6 @@ const addBody = (
       detail.dossier = observation.evidence_id;
       detail.candidate = candidate;
     } else {
-      // Request identity and dossier selection are independent of body agreement.
       if (detail.dossier !== observation.evidence_id) detail.dossier = null;
       if (detail.candidate !== candidate) detail.candidate = null;
     }
@@ -158,8 +171,8 @@ const addNames = async (
   symbols: Facts["symbols"],
   checkpoint: NativeMatchingCheckpoint,
 ): Promise<void> => {
-  for (const symbol of sourcePayload(
-    matchingRowsSchema,
+  for (const symbol of matchingRows(
+    listNamesFact,
     observation.normalized_result,
   )) {
     await checkpoint(128 + symbol.value.length * 2);
@@ -234,8 +247,6 @@ const functionFact = async (
   const address = row.address,
     detail = facts.details.get(address),
     symbols = facts.symbols.get(address);
-  // Bound expansion before creating per-occurrence sets, arrays and subsequent
-  // schema/Evidence serialization copies. Same-address aliases repeat these links.
   for (const link of detail?.links ?? [])
     await checkpoint(256 + 8 * link.length);
   for (const link of symbols?.links ?? [])
@@ -292,12 +303,6 @@ const functionFact = async (
 
 const textLength = (value: unknown): number =>
   typeof value === "string" ? value.length : 0;
-/**
- * Every row becomes exactly one emitted member: its parsed row and member
- * (768 bytes), then the report validation and Evidence normalization copies
- * that serialization digests (1280 bytes). Names and addresses are shared
- * strings, charged for UTF-16 storage and serialized copies.
- */
 const rowBytes = (row: unknown): number =>
   typeof row === "object" && row !== null
     ? 2048 +
@@ -312,14 +317,11 @@ export const readFunctionInventory = async (
   observations: readonly Evidence[],
   checkpoint: NativeMatchingCheckpoint,
 ): Promise<MatchingFunction[]> => {
-  // Charge each row's member before parsing clones it, so a borrowed retained
-  // inventory is bounded without walking the resident record and an oversized
-  // side is refused before allocation. Members share one inventory ID string.
   const source = inventory.normalized_result;
   if (Array.isArray(source))
     for (const row of source as unknown[]) await checkpoint(rowBytes(row));
   await checkpoint(256 + 8 * inventory.evidence_id.length);
-  const rows = sourcePayload(matchingRowsSchema, source);
+  const rows = matchingRows(listProceduresFact, source);
   const facts: Facts = {
     details: new Map(),
     symbols: new Map(),

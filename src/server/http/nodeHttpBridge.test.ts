@@ -10,6 +10,7 @@ import {
   type WebResponseOptions,
 } from "./nodeHttpBridge.js";
 import { waitFor } from "../../../tests/support/testWait.js";
+import { CallerAbort } from "../../domain/analysisErrorCore.js";
 
 const servers: Server[] = [];
 const encoder = new TextEncoder();
@@ -22,7 +23,6 @@ afterEach(async () => {
   }
 });
 
-/** Serve a web handler through the bridge on an ephemeral loopback port. */
 const serve = async (
   handle: (request: Request) => Response | Promise<Response>,
   options: WebResponseOptions = {},
@@ -54,7 +54,6 @@ it("ends a HEAD reply after the headers and cancels a body the handler attached"
         new ReadableStream<Uint8Array>({
           pull: async () => {
             pulls += 1;
-            // Never produces a chunk, like an idle event stream.
             await new Promise(() => undefined);
           },
           cancel: () => {
@@ -197,33 +196,26 @@ it("forwards method, URL, headers and the request body as a web Request", async 
   expect(request.headers.get("host")).toBe(new URL(origin).host);
 });
 
-it("forwards GET requests without a body", async () => {
-  const origin = await serve((request) =>
-    Response.json({ bodyless: request.body === null }),
-  );
-  const response = await fetch(`${origin}/mcp`);
-  await expect(response.json()).resolves.toEqual({ bodyless: true });
-});
-
 it("streams response chunks as the handler produces them", async () => {
+  let bodyless: boolean | undefined;
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const origin = await serve(
-    () =>
-      new Response(
-        new ReadableStream({
-          async start(controller) {
-            controller.enqueue(encoder.encode("event: message\ndata: 1\n\n"));
-            await gate;
-            controller.enqueue(encoder.encode("event: message\ndata: 2\n\n"));
-            controller.close();
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      ),
-  );
+  const origin = await serve((request) => {
+    bodyless = request.body === null;
+    return new Response(
+      new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encoder.encode("event: message\ndata: 1\n\n"));
+          await gate;
+          controller.enqueue(encoder.encode("event: message\ndata: 2\n\n"));
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
   const response = await fetch(`${origin}/stream`);
   expect(response.headers.get("content-type")).toBe("text/event-stream");
   const reader = response.body?.getReader();
@@ -238,14 +230,15 @@ it("streams response chunks as the handler produces them", async () => {
     rest += decoder.decode(value);
   }
   expect(rest).toContain("data: 2");
+  expect(bodyless).toBe(true);
 });
 
 it("aborts the web Request and cancels its response body when the client leaves", async () => {
-  let aborted = false;
+  let aborted: unknown;
   let cancelled = false;
   const origin = await serve((request) => {
     request.signal.addEventListener("abort", () => {
-      aborted = true;
+      aborted = request.signal.reason;
     });
     return new Response(
       new ReadableStream({
@@ -268,7 +261,8 @@ it("aborts the web Request and cancels its response body when the client leaves"
   await reader.read();
   controller.abort();
   await waitFor(() => {
-    expect(aborted).toBe(true);
+    expect(aborted).toBeInstanceOf(CallerAbort);
+    expect(aborted).toMatchObject({ kind: "client-disconnected" });
     expect(cancelled).toBe(true);
   });
 });

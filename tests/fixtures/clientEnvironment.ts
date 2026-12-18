@@ -1,6 +1,5 @@
 import { vi } from "vitest";
 
-/** Environment variables that redirect where supported clients keep config. */
 const CLIENT_LOCATION_ENVIRONMENT = [
   "HOME",
   "USERPROFILE",
@@ -16,6 +15,7 @@ const CLIENT_LOCATION_ENVIRONMENT = [
   "DSH_AGENTS_HOME",
   "COPILOT_HOME",
   "FACTORY_HOME_OVERRIDE",
+  "FLATPAK_XDG_CONFIG_HOME",
   "GROK_HOME",
   "GEMINI_CLI_HOME",
   "GEMINI_CLI_TRUST_WORKSPACE",
@@ -25,7 +25,21 @@ const CLIENT_LOCATION_ENVIRONMENT = [
   "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
   "HERMES_DATA_DIR_SUFFIX",
   "HERMES_HOME",
+  "FX_HOME",
+  "GOOSE_ADDITIONAL_CONFIG_FILES",
+  "GOOSE_PATH_ROOT",
+  "PROGRAMDATA",
+  "JUNIE_HOME",
+  "JUNIE_MCP_DEFAULT_LOCATIONS",
+  "JUNIE_CONFIG_LOCATION",
+  "JUNIE_CONFIG_DEFAULT_LOCATIONS",
+  "KILO_CONFIG",
+  "KILO_CONFIG_CONTENT",
+  "KILO_CONFIG_DIR",
+  "KILO_DISABLE_PROJECT_CONFIG",
   "KIMI_CODE_HOME",
+  "KIRO_HOME",
+  "MCPORTER_CONFIG",
   "LOCALAPPDATA",
   "OMP_PROFILE",
   "OPENCODE_CONFIG",
@@ -36,13 +50,14 @@ const CLIENT_LOCATION_ENVIRONMENT = [
   "QODER_CONFIG_DIR",
   "QWEN_HOME",
   "SAND_DATA_ROOT",
+  "VIBE_ENABLE_MCP",
+  "VIBE_HOME",
   "VSCODE_APPDATA",
   "VSCODE_CWD",
   "VSCODE_PORTABLE",
   "XDG_CONFIG_HOME",
 ] as const;
 
-/** Clear the developer's client locations so tests resolve only their temporary homes. */
 export const clearClientLocationEnvironment = (): void => {
   for (const name of CLIENT_LOCATION_ENVIRONMENT) vi.stubEnv(name, undefined);
 };

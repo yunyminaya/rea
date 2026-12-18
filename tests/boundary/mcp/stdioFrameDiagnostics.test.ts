@@ -11,13 +11,12 @@ import { byteEntropySchema } from "../../../src/domain/native/byteEntropy.js";
 import { workspaceCliTest } from "../../support/cli/workspaceCliFixture.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
-// Compile SDK output validators for the tools a test calls, not the whole catalog.
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
 workspaceCliTest.for([
-  { mode: "deferred", profile: "full" },
-  { mode: "eager", profile: "off" },
+  { mode: "deferred", profile: "off" },
+  { mode: "eager", profile: "compact" },
 ])(
   "reports frame validation while the $mode stdio connection remains usable",
   async ({ profile }, { workspace }) => {
@@ -49,8 +48,6 @@ workspaceCliTest.for([
     );
     try {
       await client.connect(transport);
-      // Bypass the client's request-ID allocator, but keep the real SDK wire.
-      // A valid ping is the processing barrier; rejected IDs need no timeout.
       for (const id of [Number.MAX_SAFE_INTEGER + 1, 1.5])
         await transport.send({ jsonrpc: "2.0", id, method: "ping" });
       await client.ping();
@@ -74,7 +71,6 @@ workspaceCliTest.for([
           },
         },
       );
-      // Deferred materialization must not replace the outer diagnostic owner.
       await transport.send({ jsonrpc: "2.0", id: 2.5, method: "ping" });
       await client.ping();
     } finally {

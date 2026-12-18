@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   HopperCancelledError,
   HopperProcessError,
-} from "../../../../src/domain/hopperErrors.js";
+} from "../../../../src/hopper/HopperErrors.js";
 import { ok } from "../../../../src/domain/result.js";
 import type {
   BridgeLauncher,
@@ -13,7 +13,6 @@ import type {
 } from "../../../../src/hopper/BridgeLauncher.js";
 import { HopperClient } from "../../../../src/hopper/HopperClient.js";
 
-/** A launcher process that exits 3 on its own, before any bridge readiness. */
 class ObservedExitLauncher implements BridgeLauncher {
   #notified = false;
 

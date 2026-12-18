@@ -2,8 +2,10 @@ import { GhidraAdmissionError } from "./GhidraAdmissionError.js";
 import { snapshotEnvironment } from "../process/snapshotEnvironment.js";
 import { appendCallerPath } from "../filesystem/callerPath.js";
 import { dirname } from "node:path";
-import type { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
+import {
+  type ArtifactResourceScope,
+  ArtifactReaderFailure,
+} from "../resources/index.js";
 import {
   jvmEnvironmentArguments,
   prepareJdkJavaOptions,
@@ -17,6 +19,18 @@ import {
 } from "../process/ExecFileOutput.js";
 
 export const GHIDRA_LAUNCH_SUPPORT_CAPTURE_BYTES = 64 * 1024;
+
+export interface GhidraConfiguredMaxHeap {
+  readonly value: string;
+  readonly source: (typeof GHIDRA_MAX_HEAP_SETTINGS)[number] | "default";
+}
+
+export const GHIDRA_MAX_HEAP_SETTINGS = [
+  "GHIDRA_HEADLESS_MAXMEM",
+  "GHIDRA_MAXMEM",
+] as const;
+
+const GHIDRA_DEFAULT_MAX_HEAP = "2G";
 type LaunchSupportPhase = "-envvars" | "-vmargs" | "JDK_JAVA_OPTIONS";
 type LaunchSupportOutcome = Omit<
   ExecFileOutputFailure,
@@ -52,7 +66,6 @@ export class GhidraLaunchSupportError extends Error {
   }
 }
 
-/** Launch coordinates obtained from Ghidra's own release configuration helper. */
 export const ghidraJavaLaunch = async (options: {
   readonly platform: NodeJS.Platform;
   readonly analyzeHeadlessPath: string;
@@ -70,9 +83,7 @@ export const ghidraJavaLaunch = async (options: {
   readonly command: string;
   readonly arguments: readonly string[];
   readonly environment: NodeJS.ProcessEnv;
-  /** REA-configured -Xmx value, not effective or observed JVM memory. */
-  readonly configuredMaxHeap?: string;
-  /** Frozen argfile references for wrappers which launch their own JVM. */
+  readonly configuredMaxHeap?: GhidraConfiguredMaxHeap;
   readonly preparedJdkJavaOptions?: string;
 }> => {
   const supportRoot = dirname(options.analyzeHeadlessPath);
@@ -94,8 +105,6 @@ export const ghidraJavaLaunch = async (options: {
   ];
   const supportArguments = [
     ...isolatedProperties,
-    // Only identified HotSpot VMs have these unified-logging semantics. OpenJ9
-    // uses different -Xlog behavior; missing VM identity must stay unknown.
     ...(/^(?:OpenJDK|Java HotSpot\(TM\)) (?:64-Bit )?(?:Server|Client|Zero) VM$/u.test(
       options.javaVmName ?? "",
     )
@@ -114,7 +123,6 @@ export const ghidraJavaLaunch = async (options: {
       return await execFileOutput(command, [...supportArguments, phase], {
         env: environment,
         maxBuffer: GHIDRA_LAUNCH_SUPPORT_CAPTURE_BYTES,
-        // Wait for the helper's exit on abort so no probe outlives its owner.
         stopSignal: "SIGTERM",
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       });
@@ -139,16 +147,7 @@ export const ghidraJavaLaunch = async (options: {
     if ((environment[key] ?? "") === "")
       environment[key] = line.slice(separator + 1);
   }
-  const configuredMaxHeap =
-    environment.GHIDRA_HEADLESS_MAXMEM || environment.GHIDRA_MAXMEM || "2G";
-  // The merged environment becomes the analysis JVM's environment, and the
-  // JVM applies these options variables automatically. An injected
-  // -Dos.arch/-Dos.name there selects an unvalidated native directory without
-  // appearing in vmArguments, so reject the effective values as well.
-  // JDK_JAVA_OPTIONS is the only helper variable the launched JVM expands as
-  // argument files. Inspect those effective tokens with the same
-  // platform-override policy. JAVA_TOOL_OPTIONS and _JAVA_OPTIONS treat @file
-  // as an unrecognized option rather than expanding it.
+  const configuredMaxHeap = selectedMaxHeap(environment);
   for (const key of ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"] as const)
     rejectJvmPlatformOverrides(jvmEnvironmentArguments(environment[key] ?? ""));
   const preparedJdkJavaOptions = await prepareJdkJavaOptions(
@@ -191,7 +190,7 @@ export const ghidraJavaLaunch = async (options: {
     arguments: [
       ...vmArguments,
       ...(options.platform === "darwin" ? ["-Xdock:name=Ghidra-Headless"] : []),
-      `-Xmx${configuredMaxHeap}`,
+      `-Xmx${configuredMaxHeap.value}`,
       "-XX:ParallelGCThreads=2",
       "-XX:CICompilerCount=2",
       "-Djava.awt.headless=true",
@@ -208,4 +207,14 @@ export const ghidraJavaLaunch = async (options: {
       ...options.arguments,
     ],
   };
+};
+
+const selectedMaxHeap = (
+  environment: NodeJS.ProcessEnv,
+): GhidraConfiguredMaxHeap => {
+  for (const source of GHIDRA_MAX_HEAP_SETTINGS) {
+    const value = environment[source];
+    if (value !== undefined && value !== "") return { value, source };
+  }
+  return { value: GHIDRA_DEFAULT_MAX_HEAP, source: "default" };
 };

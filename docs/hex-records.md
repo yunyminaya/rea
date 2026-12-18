@@ -53,7 +53,7 @@ Root `format_metadata` (`hex-records`) records:
 | `start_address`, `start_address_record`           | The Intel `05` EIP or the `S7`/`S8`/`S9` address, with its record type            |
 | `start_segment_cs`, `start_segment_ip`            | The Intel `03` CS:IP pair                                                         |
 | `header_hex`, `header_text`                       | S-record `S0` data as hex, and as text only when every byte is printable ASCII    |
-| `declared_data_record_count`                      | The last `S5`/`S6` count, validated against the data records before it            |
+| `declared_data_record_count`                      | The last `S5`/`S6` count, validated against preceding data records                |
 
 `variant` is `null` for an S-record file in which no data or termination
 record establishes an address width. Start addresses are declared facts, not
@@ -61,22 +61,24 @@ proven entry points.
 
 ## Facts, limitations and failures
 
-| Situation                                                                                  | Outcome                                                                      |
-| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| Gaps between regions                                                                       | Separate regions; never zero-filled                                          |
-| Out-of-order records                                                                       | Sorted into regions                                                          |
-| An address written twice with the same value                                               | Accepted and counted in `duplicate_bytes`                                    |
-| An address written twice with different values                                             | Fails, naming the address and the line spans of both writes                  |
-| Checksum mismatch, odd hex length, non-hex character, byte count disagreeing with the line | Fails with the line, declared and computed values, and record type           |
-| Line longer than 521 (Intel) or 514 (S-record) characters, excluding the line ending       | Fails before the line is decoded                                             |
-| Intel type `06` or higher, `S4`, wrong fixed length for Intel `01`–`05` or `S5`–`S9`       | Fails                                                                        |
-| Missing Intel `01` or `S7`–`S9`                                                            | Regions are returned; coverage is unknown and the file may be truncated      |
-| A non-blank record after termination, or a second `S0`                                     | Fails; blank lines are allowed anywhere                                      |
-| `S5`/`S6` count different from the data records before it                                  | Fails                                                                        |
-| Termination type not matching the data address width                                       | Reported as a limitation; the declared fact is kept                          |
-| Conflicting repeated `03`/`05` start records                                               | Fails; identical repeats are allowed                                         |
-| An Intel data record whose 16-bit offset wraps past `0xFFFF`                               | Fails: producers disagree on whether the address wraps or continues linearly |
-| I16HEX data above `0xFFFFF`, or data crossing the S1/S2/S3 address width                   | Fails                                                                        |
+| Situation                                                                                   | Outcome                                                                                    |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Gaps between regions                                                                        | Separate regions; never zero-filled                                                        |
+| Out-of-order records                                                                        | Sorted into regions                                                                        |
+| An address written twice with the same value                                                | Accepted and counted in `duplicate_bytes`                                                  |
+| An address written twice with different values                                              | Fails, naming the address and the line spans of both writes                                |
+| Checksum mismatch, odd hex length, non-hex character, byte count disagreeing with the line  | Fails with the line, declared and computed values, and record type                         |
+| Line longer than 521 (Intel) or 514 (S-record) characters, excluding the line ending        | Fails before the line is decoded                                                           |
+| Intel type `06` or higher, `S4`, wrong fixed length for Intel `01`–`05` or `S5`–`S9`        | Fails                                                                                      |
+| Missing Intel `01` or `S7`–`S9`                                                             | Regions are returned; coverage is unknown and the file may be truncated                    |
+| A non-blank record after termination, or a second `S0`                                      | Fails; blank lines are allowed anywhere                                                    |
+| `S5`/`S6` count different from the preceding data records                                   | Fails                                                                                      |
+| Data records after the final `S5`/`S6` count                                                | Regions are retained and a limitation identifies the count that does not cover all records |
+| Termination type not matching the data address width                                        | Reported as a limitation; the declared fact is kept                                        |
+| Conflicting repeated `03`/`05` start records                                                | Fails; identical repeats are allowed                                                       |
+| Intel data under an extended linear address (type `04`) that crosses `0xFFFF` in its offset | Continues linearly and wraps to address zero only at the 32-bit limit                      |
+| Other Intel data records whose 16-bit offset wraps past `0xFFFF`                            | Fails: producers disagree on whether the address wraps or continues linearly               |
+| I16HEX data above `0xFFFFF`, or data crossing the S1/S2/S3 address width                    | Fails                                                                                      |
 
 Lowercase hex, LF and CRLF line endings, and trailing spaces or tabs are
 accepted. A CR not followed by LF is an invalid character. Failures apply to
@@ -103,16 +105,30 @@ the reader waits for active region streams to close.
 
 ## Analyzing a region
 
-Inventory does not establish the CPU, byte order or memory map, or that a
-declared start address is executable. To disassemble a region, extract it and
-open the region file with `open_binary` using format `raw-binary`, an
-architecture you choose, and `entry_point` set to the region start address;
-raw-binary maps file offset 0 at `entry_point`. Each region is opened
-separately, so references between regions are not resolved. A caller-selected
-Ghidra language and base address for raw-binary imports is tracked in
-[#4246](https://github.com/morluto/rea/issues/4246); Thumb-only Cortex-M images
-may be refused or decoded in ARM state until
-[#5744](https://github.com/morluto/rea/issues/5744) is resolved.
+Use `extract_artifact` to write the selected region. The region address locates
+its first byte, which may be data. A start record declares an execution
+address for the file. Check whether it falls in the selected region and
+whether it points to code. For suspected code, run
+[`inspect_firmware_architecture_candidates`](guides/firmware/firmware-architecture-candidates.md)
+on the extracted file. The scan can leave the CPU unknown. Confirm the CPU,
+byte order and runtime address against the device or build information
+before using `open_binary`.
+
+The default [raw-binary mapping](providers/raw-binary.md) places file offset
+zero at `entry_point` and starts analysis there. Use it only when code starts
+at that offset and you know its entry address. Each region opens separately,
+so references between regions remain unresolved.
+
+For [Cortex-M](providers/raw-binary.md#arm-m-profile-images), set
+`architecture` to `arm`, choose the matching `architecture_variant` and set
+`base_address` to the runtime address of the first byte. Omit `entry_point`
+to derive Reset from the vector table. Supply `vector_table_address` if the
+table starts after a header. For a known code entry, supply its even address
+as `entry_point` instead.
+
+The proposal for a caller-selected Ghidra language and a separate load base
+outside ARM M-profile images remains open in
+[#4246](https://github.com/morluto/rea/issues/4246).
 
 ## Verification
 

@@ -1,4 +1,6 @@
-import { z } from "incur";
+import { z } from "zod";
+
+import { jsonDocumentText } from "../domain/schemaConstraints.js";
 
 const JSON_SCHEMA_DIALECT = "$schema";
 const wrapperTypes = new Set([
@@ -18,7 +20,6 @@ const innerSchema = (schema: z.ZodType): z.ZodType | undefined => {
   return inner instanceof z.ZodType ? inner : undefined;
 };
 
-/** Skip wrappers so `unknown` and `any` are recognized as the whole document. */
 const documentType = (schema: z.ZodType): string => {
   let current = schema;
   for (;;) {
@@ -30,14 +31,6 @@ const documentType = (schema: z.ZodType): string => {
   }
 };
 
-/**
- * JSON Schema for one positional JSON document.
- *
- * `{}` is only returned for a document the handler parses as `unknown` or
- * `any`. Any other empty conversion is omitted: a custom or unrepresentable
- * document must not be advertised as accepting every value. Input mode keeps
- * the type a transform accepts, so a string transform stays a string.
- */
 export const jsonInputContentSchema = (
   schema: z.ZodType,
 ): Record<string, unknown> | undefined => {
@@ -57,17 +50,12 @@ export const jsonInputContentSchema = (
   return type === "unknown" || type === "any" ? {} : undefined;
 };
 
-/** Keep the positional string and attach the document contract Incur can see. */
 export const jsonInputArgument = (
   description: string,
   schema: z.ZodType,
 ): z.ZodString => {
-  const argument = z.string().describe(description);
-  const contentSchema = jsonInputContentSchema(schema);
-  return contentSchema === undefined
-    ? argument.meta({ contentMediaType: "application/json" })
-    : argument.meta({
-        contentMediaType: "application/json",
-        contentSchema,
-      });
+  return jsonDocumentText(
+    z.string().describe(description),
+    jsonInputContentSchema(schema),
+  );
 };

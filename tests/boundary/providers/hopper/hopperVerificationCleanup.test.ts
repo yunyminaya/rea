@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 
 import { snapshotHopperRuntime } from "../../../../scripts/lib/real-hopper-cleanup.mjs";
-import { acquireHopperTargetLease } from "../../../../src/process/HopperLease.js";
+import { acquireHopperTargetLease } from "../../../../src/hopper/HopperLease.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
 it.skipIf(process.platform === "win32")(
@@ -134,8 +134,6 @@ it("requires the selected run identity before treating a session as identified",
 });
 
 const createLeaseWorkspace = async (): Promise<string> => {
-  // Unix socket paths must fit the host sockaddr_un limit, independently of
-  // the test runner's potentially long redirected temporary directory.
   const parent = await mkdtemp("/tmp/rhv-");
   onTestFinished(() => rm(parent, { recursive: true, force: true }));
   return parent;

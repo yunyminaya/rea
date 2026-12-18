@@ -1,70 +1,54 @@
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import { desktopLibraryPolicyInputSchema } from "../domain/desktop/libraryPolicy.js";
 import { desktopViewPolicyInputSchema } from "../domain/desktop/desktopViewPolicy.js";
-import { safeParseJson } from "../domain/safeJson.js";
 import { createInterface } from "node:readline";
 
-import { z } from "incur";
+import { z } from "zod";
 import type { Logger } from "pino";
 
 import { captureDesktopApplication } from "../application/desktop/DesktopApplicationCapture.js";
 import type { DesktopStateReaders } from "../application/desktop/DesktopApplicationState.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
-import { bindArtifactFileCleanup } from "../artifacts/ArtifactFileOperation.js";
+import {
+  ArtifactReaderFailure,
+  ArtifactResourceScope,
+  bindArtifactFileCleanup,
+} from "../resources/index.js";
 import type { Evidence } from "../domain/evidence.js";
 import { localPathStringSchema } from "../domain/localPath.js";
 import { err, ok } from "../domain/result.js";
+import { cliJsonText } from "./cliJsonOption.js";
 import { finishAnalysisCommand } from "./finishAnalysisCommand.js";
 import { projectCliAnalysisResult } from "./projectCliAnalysisResult.js";
 import { absoluteCallerPath } from "../filesystem/callerPath.js";
 import { cliDecimalField } from "./options.js";
-import { CLI_COMMANDS } from "../cliCommandNames.js";
-import { logCliCommand } from "../cliLogging.js";
+import { CLI_COMMANDS } from "../contracts/cliCommandNames.js";
+import { logProjected } from "../cliLogging.js";
 import {
   DESKTOP_CAPTURE_DEFAULTS,
   type DesktopCaptureProgress,
 } from "../domain/desktop/desktopCapture.js";
+import {
+  createDesktopCaptureProvider,
+  runDesktopTaskReader,
+} from "../desktop/DesktopCaptureProvider.js";
 import { SessionRequestQueue } from "../desktop/DesktopSessionRequests.js";
 import { withCommandCancellation } from "./commandCancellation.js";
+import { registerCliCommand } from "./commandRegistry.js";
 import type { CliInstance } from "./types.js";
 import { writeCliProgressLine } from "./cliProgress.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-/** One coherent view policy; invalid JSON and unknown controls fail at admission. */
-const viewPolicyOption = z
-  .string()
-  .transform((text, context) => {
-    const parsed = safeParseJson(text);
-    if (!parsed.ok) {
-      context.addIssue({
-        code: "custom",
-        message: "view-policy must be a JSON object",
-      });
-      return z.NEVER;
-    }
-    return parsed.value;
-  })
+const viewPolicyOption = cliJsonText("view-policy must be a JSON object")
   .pipe(desktopViewPolicyInputSchema)
   .optional()
   .describe(
     "JSON budget overrides: file_bytes, sqlite_tables, sqlite_rows, sqlite_view_bytes, text_lines, xml_nodes, xml_depth, parsed_bytes, json_depth, zip_entries, zip_entry_bytes, zip_bytes, zip_ratio. Positive safe integers. Applies on this call and to exported readers; no restart. Does not recover bytes the capture never retained or raise Evidence/worker limits.",
   );
 
-/** Caller-selected inventory headroom; does not raise content-retention budgets. */
-const libraryPolicyOption = z
-  .string()
-  .transform((text, context) => {
-    const parsed = safeParseJson(text);
-    if (!parsed.ok) {
-      context.addIssue({
-        code: "custom",
-        message: "library-policy must be a JSON object",
-      });
-      return z.NEVER;
-    }
-    return parsed.value;
-  })
+const libraryPolicyOption = cliJsonText("library-policy must be a JSON object")
   .pipe(desktopLibraryPolicyInputSchema)
   .optional()
   .describe(
@@ -74,7 +58,6 @@ const libraryPolicyOption = z
 const positive = (fallback: number) =>
   cliDecimalField(z.int().positive().default(fallback));
 
-/** Options of `capture-desktop-application`. */
 const captureOptions = z.object({
   libraryPolicy: libraryPolicyOption,
   desktopEntry: z
@@ -89,8 +72,6 @@ const captureOptions = z.object({
     .describe(
       "Executable path or program name on PATH, instead of a desktop entry",
     ),
-  // An empty argument reaches the application as is. Path options refuse
-  // one, because normalizing it would select the current directory.
   argument: z
     .array(z.string())
     .optional()
@@ -127,7 +108,6 @@ const captureOptions = z.object({
     ),
 });
 
-/** The checkpoints a bundle's seed and a task's end state are read at. */
 const checkpointOptions = {
   seedCheckpoint: z
     .string()
@@ -159,7 +139,6 @@ const checkpointOptions = {
     ),
 };
 
-/** The withhold selection the checkpoint options name. */
 const withholdOf = (options: {
   readonly withholdFrom?: string | undefined;
   readonly withholdTo?: string | undefined;
@@ -170,12 +149,6 @@ const withholdOf = (options: {
   paths: options.withholdPath ?? [],
 });
 
-/**
- * Run a desktop operation with SQLite and dconf readers, finishing through
- * the shared command owner so the result, cancellation and the SQLite
- * service's cleanup are all kept. The readers load here, so registering the
- * command catalog never loads them.
- */
 const withStateReaders = async (
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal,
@@ -192,9 +165,11 @@ const withStateReaders = async (
     import("../desktop/DconfDatabaseReader.js"),
   ]);
   const sqlite = createSqliteDatabaseService(environment);
+  const resources = new ArtifactResourceScope();
   return finishAnalysisCommand(
     async () => {
       const result = await run({
+        resources,
         sqlite: (database, readSignal, policy) =>
           readSqliteStateView(sqlite, database, readSignal, policy),
         dconf: (database, readSignal) =>
@@ -205,6 +180,11 @@ const withStateReaders = async (
     {
       close: async () => {
         const failures: unknown[] = [];
+        try {
+          await resources.close();
+        } catch (cause: unknown) {
+          failures.push(cause);
+        }
         try {
           await sqlite.close();
         } catch (cause: unknown) {
@@ -228,8 +208,7 @@ const withStateReaders = async (
                 ? ArtifactReaderFailure.cleanupObservation(cause, [])
                 : {
                     resources: [],
-                    reason:
-                      cause instanceof Error ? cause.message : String(cause),
+                    reason: errorMessage(cause),
                   };
             const failure = new ProviderCleanupError(
               "rea-desktop",
@@ -240,13 +219,9 @@ const withStateReaders = async (
             bindArtifactFileCleanup(cause, failure);
             return failure;
           });
-          const combined = analysisErrorWithCleanupFailure(
-            typed[0]!,
-            typed[1]!,
-            operation,
+          throw typed.reduce((primary, cleanup) =>
+            analysisErrorWithCleanupDependencies(primary, cleanup, operation),
           );
-          combined.bindCleanupDependencies(typed);
-          throw combined;
         }
       },
     },
@@ -256,7 +231,6 @@ const withStateReaders = async (
   ).then(projectCliAnalysisResult);
 };
 
-/** The export's options for withheld state beyond the window: seeding it with consent, the consent file and the copy. */
 const withheldExportOptions = {
   seedWithheld: z
     .boolean()
@@ -276,7 +250,6 @@ const withheldExportOptions = {
     ),
 };
 
-/** The export request's withheld fields from the CLI options, paths made absolute. */
 const withheldRequestOf = (
   options: Parameters<typeof withholdOf>[0] & {
     readonly seedWithheld: boolean;
@@ -296,19 +269,22 @@ const withheldRequestOf = (
       : absoluteCallerPath(options.withheldCopy),
 });
 
-/** Register the export of a capture folder as a computer app bundle. */
+const captureFolderArguments = {
+  capture: localPathStringSchema.describe(
+    "Folder written by capture-desktop-application",
+  ),
+};
+
 const registerDesktopExportCommand = (
   cli: CliInstance,
   logger: Logger,
   environment: NodeJS.ProcessEnv,
 ): void => {
-  cli.command(CLI_COMMANDS.exportDesktopApplication, {
+  registerCliCommand(cli, CLI_COMMANDS.exportDesktopApplication, {
     description:
       "Export a desktop application capture folder as an agentenv computer app bundle: class, env.toml, skill and seed",
     args: z.object({
-      capture: localPathStringSchema.describe(
-        "Folder written by capture-desktop-application",
-      ),
+      ...captureFolderArguments,
       directory: localPathStringSchema.describe(
         "New or empty bundle directory",
       ),
@@ -366,7 +342,7 @@ const registerDesktopExportCommand = (
     }),
     run: ({ args, options }) =>
       withCommandCancellation((signal) =>
-        logCliCommand(
+        logProjected(
           logger,
           CLI_COMMANDS.exportDesktopApplication,
           async () => {
@@ -402,7 +378,7 @@ const registerDesktopExportCommand = (
                     ...withheldRequestOf(options),
                     viewPolicy: options.viewPolicy,
                   },
-                  readers,
+                  { ...readers, taskReader: runDesktopTaskReader },
                   signal,
                 ),
             );
@@ -412,24 +388,19 @@ const registerDesktopExportCommand = (
   });
 };
 
-/** Register the change summary an agent writes a task from. */
 const registerDesktopTaskCommand = (
   cli: CliInstance,
   logger: Logger,
   environment: NodeJS.ProcessEnv,
 ): void => {
-  cli.command(CLI_COMMANDS.describeDesktopApplicationTask, {
+  registerCliCommand(cli, CLI_COMMANDS.describeDesktopApplicationTask, {
     description:
       "Describe how a desktop application capture's files changed from the seed checkpoint to the end, with suggested checks and a task draft to complete for export-desktop-application --task",
-    args: z.object({
-      capture: localPathStringSchema.describe(
-        "Folder written by capture-desktop-application",
-      ),
-    }),
+    args: z.object(captureFolderArguments),
     options: z.object({ ...checkpointOptions, viewPolicy: viewPolicyOption }),
     run: ({ args, options }) =>
       withCommandCancellation((signal) =>
-        logCliCommand(
+        logProjected(
           logger,
           CLI_COMMANDS.describeDesktopApplicationTask,
           async () => {
@@ -458,20 +429,15 @@ const registerDesktopTaskCommand = (
   });
 };
 
-/** Register the state view over a capture folder. */
 const registerDesktopStateCommand = (
   cli: CliInstance,
   logger: Logger,
   environment: NodeJS.ProcessEnv,
 ): void => {
-  cli.command(CLI_COMMANDS.inspectDesktopApplicationState, {
+  registerCliCommand(cli, CLI_COMMANDS.inspectDesktopApplicationState, {
     description:
       "Read a desktop application capture folder into the application's state: roles, typed JSON views of each version and kinds of change",
-    args: z.object({
-      capture: localPathStringSchema.describe(
-        "Folder written by capture-desktop-application",
-      ),
-    }),
+    args: z.object(captureFolderArguments),
     options: z.object({
       viewPolicy: viewPolicyOption,
       statePath: z
@@ -483,7 +449,7 @@ const registerDesktopStateCommand = (
     }),
     run: ({ args, options }) =>
       withCommandCancellation((signal) =>
-        logCliCommand(
+        logProjected(
           logger,
           CLI_COMMANDS.inspectDesktopApplicationState,
           async () => {
@@ -507,7 +473,6 @@ const registerDesktopStateCommand = (
   });
 };
 
-/** Register the interactive Linux desktop application capture. */
 export const registerDesktopCaptureCommands = (
   cli: CliInstance,
   logger: Logger,
@@ -516,13 +481,13 @@ export const registerDesktopCaptureCommands = (
   registerDesktopStateCommand(cli, logger, environment);
   registerDesktopExportCommand(cli, logger, environment);
   registerDesktopTaskCommand(cli, logger, environment);
-  cli.command(CLI_COMMANDS.captureDesktopApplication, {
+  registerCliCommand(cli, CLI_COMMANDS.captureDesktopApplication, {
     description:
       "Launch a Linux desktop application, watch it while it is used and record its windows and state at checkpoints read from stdin",
     options: captureOptions,
     run: ({ options }) =>
       withCommandCancellation((signal) =>
-        logCliCommand(
+        logProjected(
           logger,
           CLI_COMMANDS.captureDesktopApplication,
           async () => {
@@ -551,9 +516,10 @@ export const registerDesktopCaptureCommands = (
                       : absoluteCallerPath(options.packageFile),
                 },
                 {
-                  platform: process.platform,
+                  platform: HOST_PLATFORM.platform,
                   environment,
                   callerDirectory: process.cwd(),
+                  desktop: createDesktopCaptureProvider(),
                   nextRequest: () => requests.next(),
                   report: async (message, event) => {
                     const progress: DesktopCaptureProgress = {

@@ -1,3 +1,4 @@
+import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { withVerifierCleanup } from "../../../scripts/lib/verifier-cleanup.mjs";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -11,12 +12,10 @@ import { workspaceCliTest as test } from "../../support/cli/workspaceCliFixture.
 import type { TestWorkspace } from "../../support/workspace/workspaceFixture.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
-// Compile SDK output validators for the tools a test calls, not the whole catalog.
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
 const isolatedEnvironment = (workspace: TestWorkspace) => ({
-  // Discovery still needs the host's process-ownership prerequisites, such as ps.
   PATH: process.env.PATH ?? "",
   HOME: workspace.home,
   USERPROFILE: workspace.home,
@@ -92,7 +91,7 @@ test("retains the selected endpoint when a direct JEB connection fails", async (
       const refusal = parseMcpToolError(
         await client.callTool(
           { name: "inspect_jeb_client", arguments: {} },
-          { toolDefinition: definition },
+          { toolDefinition: withCanonicalOutputSchema(definition) },
         ),
       );
       expect(refusal.error).toMatchObject({
@@ -169,7 +168,7 @@ test("starts production stdio MCP and retains peer requests around a JEB configu
     const refusal = parseMcpToolError(
       await client.callTool(
         { name: "inspect_jeb_client", arguments: {} },
-        { toolDefinition: definition },
+        { toolDefinition: withCanonicalOutputSchema(definition) },
       ),
     );
     expect(refusal.error).toMatchObject({

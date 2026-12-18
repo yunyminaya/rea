@@ -1,6 +1,11 @@
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { expect, it, vi } from "vitest";
 
-import { createEvidence, type Evidence } from "../../domain/evidence.js";
+import {
+  createEvidence,
+  isImmutableEvidence,
+  type Evidence,
+} from "../../domain/evidence.js";
 import {
   createEvidenceBundle,
   createImmutableEvidenceBundle,
@@ -13,6 +18,9 @@ import {
 } from "../../domain/residualUnknown.js";
 import { createAnalysisExecutionEvidence } from "../../domain/analysisObservation.js";
 import { estimateJsonStorage } from "../JsonAuthenticationHeadroom.js";
+import { createWorkflowEvidence } from "../WorkflowEvidence.js";
+import { completedOperationEvidence } from "../binary/SessionEvidenceReuse.js";
+import type { BinaryTarget } from "../../domain/binaryTargetTypes.js";
 import { ok } from "../../domain/result.js";
 import { admitCompletedAnalysis } from "./admitCompletedAnalysis.js";
 import { recordEvidenceSources } from "./recordEvidenceSources.js";
@@ -53,7 +61,6 @@ const updateInput = (unknown: ResidualUnknown) =>
     resolution: unknown.resolution,
   });
 
-/** A completed unrestricted control supplies admission boundaries without repeating the estimator. */
 const recordCost = (evidence: Evidence): number => {
   const records = new InvestigationRecords({
     maximumRepresentationBytes: Number.MAX_SAFE_INTEGER,
@@ -82,7 +89,7 @@ it("returns only authenticated Evidence when a completed record exceeds retentio
   if (invalid.ok) throw new Error("Expected integrity refusal");
   expect(invalid.error._tag).toBe("EvidenceIntegrityError");
   expect(invalid.error.partialObservation).toBeUndefined();
-  const mutable = createEvidence(undefined, provider, {
+  const mutable = createEvidence(unknownTarget("not-observed"), provider, {
     operation: "health",
     parameters: {},
     result: { value: 1 },
@@ -94,6 +101,76 @@ it("returns only authenticated Evidence when a completed record exceeds retentio
     throw new Error("Expected authentication headroom refusal");
   expect(noHeadroom.error._tag).toBe("AnalysisResourceConstraintError");
   expect(noHeadroom.error.partialObservation).toBeUndefined();
+});
+
+it("applies authentication admission to a fresh caller-selected alias", () => {
+  const target: BinaryTarget = {
+    kind: "executable",
+    format: "mach-o",
+    architecture: "arm64",
+    availableArchitectures: ["arm64"],
+    path: "/fixture/target",
+    callerInputPath: "/fixture/alias",
+    sha256: "a".repeat(64),
+  };
+  const workflow = createWorkflowEvidence({
+    target,
+    operation: "binary_overview",
+    parameters: {},
+    result: { value: 1 },
+    upstreamProfile: undefined,
+    upstreamLimitations: [],
+  });
+  const execution = {
+    result: { value: 1 },
+    rawResult: null,
+    provider,
+    locations: [],
+    limitations: [],
+  };
+  const constrained = new InvestigationRecords({
+    availableAuthenticationBytes: () => 0,
+  });
+  const admitRecovery = vi.fn(
+    constrained.admitRecoveryObservation.bind(constrained),
+  );
+  const refusedPrimitive = completedOperationEvidence(
+    "address_name",
+    {},
+    execution,
+    { target, admitRecovery },
+  );
+  expect(admitRecovery).toHaveBeenCalledWith(
+    expect.objectContaining({ caller_input_path: target.callerInputPath }),
+    "address_name",
+    expect.anything(),
+  );
+  if (refusedPrimitive.ok)
+    throw new Error(
+      "Expected authentication refusal before Evidence construction",
+    );
+  expect(refusedPrimitive.error._tag).toBe("AnalysisResourceConstraintError");
+  expect(refusedPrimitive.error.partialObservation).toBeUndefined();
+  expect(constrained.statistics().retainedRepresentationBytes).toBe(0);
+
+  const refusedWorkflow = constrained.recordEvidence(workflow);
+  if (refusedWorkflow.ok)
+    throw new Error("Expected mutable Evidence authentication refusal");
+  expect(refusedWorkflow.error._tag).toBe("AnalysisResourceConstraintError");
+  expect(refusedWorkflow.error.partialObservation).toBeUndefined();
+  expect(constrained.hasEvidence(workflow.evidence_id)).toBe(false);
+
+  const control = new InvestigationRecords();
+  const primitive = completedOperationEvidence("address_name", {}, execution, {
+    target,
+    admitRecovery: control.admitRecoveryObservation.bind(control),
+  });
+  if (!primitive.ok) throw primitive.error;
+  expect(isImmutableEvidence(primitive.value)).toBe(true);
+  for (const evidence of [workflow, primitive.value]) {
+    expect(evidence.caller_input_path).toBe(target.callerInputPath);
+    expect(control.recordEvidence(evidence)).toEqual(ok("added"));
+  }
 });
 
 it("admits exact capacity, rejects cumulative growth atomically, and releases accounting on clear", () => {
@@ -113,7 +190,11 @@ it("admits exact capacity, rejects cumulative growth atomically, and releases ac
   expect(records.statistics()).toEqual(before);
   expect(records.recordEvidence(second)).toMatchObject({
     ok: false,
-    error: { _tag: "AnalysisResourceConstraintError", resource: "capacity" },
+    error: {
+      _tag: "AnalysisResourceConstraintError",
+      resource: "capacity",
+      recovery: { measuredExhaustion: true },
+    },
   });
   expect(records.statistics()).toEqual(before);
   expect(records.evidenceForAnalysis(first.evidence_id)).toBe(borrowed);
@@ -262,6 +343,37 @@ it("preserves the current Unknown revision and mutation history when an update e
   expect(records.exportEvidenceBundle()).toEqual(base);
 });
 
+it("refreshes the immutable bundle after importing and updating Unknown history", () => {
+  const source = new InvestigationRecords();
+  const created = source.recordUnknown(unknownInput);
+  if (!created.ok) throw created.error;
+
+  const records = new InvestigationRecords();
+  const retained = observe(41);
+  expect(records.recordEvidence(retained).ok).toBe(true);
+  const before = records.immutableEvidenceBundle();
+
+  expect(records.mergeEvidenceBundle(source.immutableEvidenceBundle()).ok).toBe(
+    true,
+  );
+  const imported = records.immutableEvidenceBundle();
+  expect(imported.records.map((record) => record.evidence_id)).toContain(
+    retained.evidence_id,
+  );
+  expect(imported.records).toHaveLength(2);
+  expect(imported.unknowns).toEqual([created.value]);
+  expect(records.immutableEvidenceBundle()).toBe(imported);
+  expect(before.unknowns).toEqual([]);
+
+  const updated = records.updateUnknown(updateInput(created.value));
+  if (!updated.ok) throw updated.error;
+  expect(records.immutableEvidenceBundle().unknowns).toEqual([
+    created.value,
+    updated.value,
+  ]);
+  expect(imported.unknowns).toEqual([created.value]);
+});
+
 it("rejects metadata growth atomically even when the import also carries existing Unknown history", () => {
   const source = observe(1, "/small");
   const control = new InvestigationRecords();
@@ -373,11 +485,8 @@ it("accounts for the generated subject limitation before admitting a subjectless
     subject: null,
   } as const;
   let admitted: ReturnType<typeof estimateJsonStorage> | undefined;
-  const result = admitCompletedAnalysis(
-    "health",
-    {},
-    observation,
-    (input, _operation, additional) => {
+  const result = admitCompletedAnalysis("health", {}, observation, {
+    admit: (input, _operation, additional) => {
       const estimate = estimateJsonStorage(input);
       admitted = {
         valueBytes: estimate.valueBytes + additional.valueBytes,
@@ -386,7 +495,7 @@ it("accounts for the generated subject limitation before admitting a subjectless
       };
       return ok(undefined);
     },
-  );
+  });
   expect(result.ok).toBe(true);
   const actual = estimateJsonStorage(
     createAnalysisExecutionEvidence("health", {}, observation, "observed"),

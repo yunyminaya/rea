@@ -2,28 +2,37 @@ import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 
 import {
-  prepareSnapshotEntry,
+  prepareOwnedSnapshotEntry,
   parsePreparedAnalysisSnapshot,
   type PreparedSnapshotEntry,
-  serializeAnalysisSnapshot,
+  serializeAnalysisSnapshotParts,
   type AnalysisSnapshot,
 } from "../../domain/analysisSnapshot.js";
 import {
   EvidenceFileError,
   EvidenceIntegrityError,
+  type EvidencePublicationRecovery,
 } from "../../domain/evidenceErrors.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { describeValidationFailure } from "../../domain/validationFailure.js";
+import { validationIssueOptions } from "../../domain/evidenceValidation.js";
+import { isUnsupportedEvidenceFormat } from "../../domain/evidenceFormat.js";
 import type { AnalysisResourceConstraintError } from "../../domain/analysisErrorCore.js";
-import { AnalysisCancelledError } from "../../domain/analysisErrorCore.js";
-import { readJsonObjectMembersFile, writeTextFile } from "../JsonFiles.js";
+import {
+  AnalysisCancelledError,
+  cancelledBy,
+} from "../../domain/analysisErrorCore.js";
+import { readJsonObjectMembersFile } from "../JsonFiles.js";
+import {
+  writeTextParts,
+  type ArtifactResourceScope,
+  type TextFileOverwrite,
+} from "../../resources/index.js";
 import type { JsonObjectMemberReader } from "../JsonInputFile.js";
-import type { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
 
 type SnapshotFailure = EvidenceFileError | EvidenceIntegrityError;
 const READ_OPERATION = "open_binary";
 
-/** Read and validate an analysis snapshot from the caller's path. */
 export const readAnalysisSnapshot = async (
   path: string,
   signal?: AbortSignal,
@@ -67,6 +76,7 @@ export const readAnalysisSnapshot = async (
       signal,
       resources,
       READ_OPERATION,
+      { combineScans: true },
     );
     if (!loaded.ok) return loaded;
     signal?.throwIfAborted();
@@ -75,22 +85,16 @@ export const readAnalysisSnapshot = async (
       entries.finish(),
       workflows.finish(),
     );
-    // Deliver queued cancellation before handing a complete cache to the session.
     await setImmediate();
     signal?.throwIfAborted();
     return ok(snapshot);
   } catch (cause: unknown) {
     if (signal?.aborted === true)
-      return err(
-        new AnalysisCancelledError(READ_OPERATION, { cause: signal.reason }),
-      );
-    return err(
-      new EvidenceIntegrityError(snapshotValidationMessage(cause), { cause }),
-    );
+      return err(cancelledBy(READ_OPERATION, signal));
+    return err(snapshotValidationError(cause));
   }
 };
 
-/** Locate an entry's schema issues within its snapshot collection. */
 const locateEntryFailure = (
   cause: unknown,
   collection: string,
@@ -120,7 +124,7 @@ const snapshotEntryReader = (kind: "provider" | "workflow") => {
     accept: (value) => {
       if (failure !== undefined) return;
       try {
-        entries.push(prepareSnapshotEntry(value, kind));
+        entries.push(prepareOwnedSnapshotEntry(value, kind));
       } catch (cause: unknown) {
         throw locateEntryFailure(cause, collection, entries.length);
       }
@@ -140,30 +144,40 @@ const snapshotEntryReader = (kind: "provider" | "workflow") => {
   };
 };
 
-/** Atomically write a deterministic analysis snapshot to the caller's path. */
 export const writeAnalysisSnapshot = async (
   snapshot: AnalysisSnapshot,
   path: string,
-  overwrite: boolean,
+  overwrite: TextFileOverwrite,
   resources: ArtifactResourceScope,
+  recovery?: EvidencePublicationRecovery,
 ): Promise<
   Result<{ readonly path: string; readonly bytes: number }, SnapshotFailure>
 > => {
-  let encoded: string;
+  let encoded: Iterable<string>;
   try {
-    encoded = serializeAnalysisSnapshot(snapshot);
+    encoded = serializeAnalysisSnapshotParts(snapshot);
   } catch (cause: unknown) {
-    return err(
-      new EvidenceIntegrityError(snapshotValidationMessage(cause), { cause }),
-    );
+    return err(snapshotValidationError(cause));
   }
-  return writeTextFile(encoded, path, overwrite, resources);
+  return writeTextParts(
+    encoded,
+    path,
+    overwrite,
+    resources,
+    undefined,
+    recovery,
+  );
 };
 
-const snapshotValidationMessage = (cause: unknown): string => {
-  if (cause instanceof z.ZodError)
-    return `Analysis snapshot validation failed ${describeValidationFailure(cause)}`;
-  return cause instanceof TypeError
-    ? cause.message
-    : "Analysis snapshot validation failed";
+const snapshotValidationError = (cause: unknown): EvidenceIntegrityError => {
+  const message =
+    cause instanceof z.ZodError
+      ? `Analysis snapshot validation failed ${describeValidationFailure(cause)}`
+      : cause instanceof TypeError || isUnsupportedEvidenceFormat(cause)
+        ? cause.message
+        : "Analysis snapshot validation failed";
+  return new EvidenceIntegrityError(message, {
+    cause,
+    ...validationIssueOptions(cause, []),
+  });
 };

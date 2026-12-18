@@ -48,7 +48,6 @@ describe.skipIf(process.platform !== "darwin")(
           )?.fields.name,
         ).toBe("@rpath/libprobe.dylib (offset 24)");
 
-        // One architecture can still have a FAT container header.
         const universal = join(directory, "libprobe-universal.dylib");
         const combined = await processes.run("/usr/bin/lipo", [
           "-create",
@@ -66,7 +65,7 @@ describe.skipIf(process.platform !== "darwin")(
         expect(fat.format).toBe("mach-o-universal");
         expect(fat.architectures.items).toHaveLength(1);
         expect(fatResult.json).toMatchObject({
-          subject: { format: fat.format },
+          subject: { identity: { format: fat.format } },
         });
         expect(inspected.format).toBe("mach-o");
       },

@@ -18,7 +18,6 @@ interface AdbSelectorCase {
   readonly valid: string;
   readonly invalid: string;
   readonly constraint: Readonly<Record<string, unknown>>;
-  /** Positional arguments between the serial and the checked field. */
   readonly between?: Readonly<Record<string, string>>;
   readonly options?: readonly string[];
 }
@@ -101,6 +100,7 @@ cliTest.skipIf(process.platform === "win32")(
       binary,
       `#!${process.execPath}
 const args = process.argv.slice(2);
+if (args[0] === 'start-server') process.exit(0);
 if (args[0] === 'version') {
   console.log('Android Debug Bridge version 1.0.41\\nVersion 34.0.5-fixture\\nInstalled as ' + process.argv[1]);
   process.exit(0);
